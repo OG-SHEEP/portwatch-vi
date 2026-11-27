@@ -1,0 +1,52 @@
+name: Sync and Notify on tracker.json
+
+on:
+  schedule:
+    - cron: '*/15 * * * *' # Checks upstream every 15 minutes
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  sync-and-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Save previous commit
+        id: prev
+        run: echo "sha=$(git rev-parse HEAD)" >> $GITHUB_OUTPUT
+
+      - name: Sync upstream repo
+        id: sync
+        uses: aormsby/Fork-Sync-With-Upstream-action@v3.4.1
+        with:
+          upstream_sync_repo: 4lwayz/portwatch-vi
+          upstream_sync_branch: main
+          target_sync_branch: main
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check if data/tracker.json changed
+        id: check_file
+        run: |
+          git fetch origin main
+          if git diff --name-only ${{ steps.prev.outputs.sha }} origin/main | grep -q "^data/tracker.json$"; then
+            echo "changed=true" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Notify via GitHub Issue
+        if: steps.check_file.outputs.changed == 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title: 'portwatch-vi: data/tracker.json updated',
+              body: 'Upstream `data/tracker.json` was modified and synced to your fork.',
+              assignees: ['OG-SHEEP']
+            });
