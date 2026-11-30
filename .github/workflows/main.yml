@@ -1,4 +1,4 @@
-name: Sync portwatch-vi
+name: Sync and Release portwatch-vi
 
 on:
   schedule:
@@ -11,6 +11,8 @@ permissions:
 jobs:
   sync:
     runs-on: ubuntu-latest
+    outputs:
+      has_new_commits: ${{ steps.sync.outputs.has_new_commits }}
     steps:
       - name: Checkout Fork
         uses: actions/checkout@v4
@@ -19,6 +21,7 @@ jobs:
           token: ${{ secrets.sync_token }}
 
       - name: Sync with Upstream
+        id: sync
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@://github.com"
@@ -28,4 +31,28 @@ jobs:
           if ! git diff --cached --quiet; then
             git commit -m "Sync with upstream"
             git push origin main
+            echo "has_new_commits=true" >> $GITHUB_OUTPUT
+          else
+            echo "has_new_commits=false" >> $GITHUB_OUTPUT
           fi
+
+  release:
+    needs: sync
+    if: needs.sync.outputs.has_new_commits == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Latest Code
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Zip Repository Files
+        run: zip -r portwatch-vi.zip . -x "*.git*"
+
+      - name: Publish ZIP to Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          token: ${{ secrets.sync_token }}
+          tag_name: build-${{ github.run_number }}
+          name: portwatch-vi Build #${{ github.run_number }}
+          files: portwatch-vi.zip
