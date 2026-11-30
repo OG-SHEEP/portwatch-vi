@@ -1,4 +1,4 @@
-name: portwatch
+name: Sync portwatch-vi
 
 on:
   schedule:
@@ -11,8 +11,6 @@ permissions:
 jobs:
   sync:
     runs-on: ubuntu-latest
-    outputs:
-      has_new_commits: ${{ steps.sync.outputs.has_new_commits }}
     steps:
       - name: Checkout Fork
         uses: actions/checkout@v4
@@ -21,41 +19,13 @@ jobs:
           token: ${{ secrets.sync_token }}
 
       - name: Sync with Upstream
-        id: sync
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@://github.com"
-          git remote add upstream https://github.com/4lwayz/portwatch-vi
+          git remote add upstream https://github.com
           git fetch upstream
           git checkout upstream/main -- . ':!.github/workflows'
           if ! git diff --cached --quiet; then
             git commit -m "Sync with upstream"
             git push origin main
-            echo "has_new_commits=true" >> $GITHUB_OUTPUT
-          else
-            echo "has_new_commits=false" >> $GITHUB_OUTPUT
           fi
-
-  build:
-    needs: sync
-    if: needs.sync.outputs.has_new_commits == 'true' || github.event_name == 'workflow_dispatch'
-    runs-on: windows-latest
-    steps:
-      - name: Checkout Latest Code
-        uses: actions/checkout@v4
-        with:
-          ref: main
-
-      - name: Install Rust Toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Build Release EXE
-        run: cargo build --release
-
-      - name: Publish EXE to Releases
-        uses: softprops/action-gh-release@v2
-        with:
-          token: ${{ secrets.sync_token }}
-          tag_name: build-${{ github.run_number }}
-          name: coolfox Build #${{ github.run_number }}
-          files: target/release/*.exe
