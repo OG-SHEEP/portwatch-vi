@@ -2,7 +2,7 @@ name: Sync and Release portwatch-vi
 
 on:
   schedule:
-    - cron: '*/30 * * * *' # Checks every 30 minutes
+    - cron: '13,43 * * * *' # Runs at :13 and :43 past every hour (less crowded)
   workflow_dispatch: # Allows manual trigger from the Actions tab
 
 permissions:
