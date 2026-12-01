@@ -531,17 +531,22 @@ export function scoreBuilds({ reports, users = {}, now = Date.now(), config = {}
     };
   }
 
+  // Per tester: reliability, and the reports that landed close to everyone else's (+POINTS.accurate). No
+  // report loses its points for standing out (owner, 2026-12-01: "I don't want people who submit genuine tests
+  // to get them removed"): until then the run flagged reports far from the rest and took their points, and
+  // about a third of reports that reached the game world were flagged, most of them honest (AMD cards with RT
+  // on, 8 GB cards out of video memory). A wild report just counts for less in the score (steps 5 and 6 above).
   const outUsers = {};
   for (const x of rows) {
-    const u = outUsers[x.user] || (outUsers[x.user] = { reliability: Math.round(state.rel(x.user) * 1000) / 1000, reports: 0, accurate: [], flagged: [] });
+    const u = outUsers[x.user] || (outUsers[x.user] = { reliability: Math.round(state.rel(x.user) * 1000) / 1000, reports: 0, accurate: [] });
     u.reports += 1;
     const zs = Object.values(x.z);
     if (builds[x.build].testers >= 8 && zs.length && zs.every((z) => Math.abs(z) < 1.5)) u.accurate.push(x.r.id);
-    if (zs.some((z) => Math.abs(z) > 4)) u.flagged.push(x.r.id);
   }
 
-  // Each build's published result is its better mode (by trial score; RT on wins a tie), labelled with
-  // which one it is, plus a short summary of both.
+  // Each build's published result is its better mode (by score; RT on wins a tie), labelled with which one
+  // it is, plus both modes in full (less the feature ratings), so the homepage's RT filter can show either.
+  // score, fps and render stay at the top of each mode for anything that read the earlier short summary.
   const byBase = {};
   for (const [key, res] of Object.entries(builds)) {
     const [base, mode] = key.split('~');
@@ -554,7 +559,7 @@ export function scoreBuilds({ reports, users = {}, now = Date.now(), config = {}
       ...modes[pick],
       rt: pick,
       testers: new Set(rows.filter((x) => x.r.base === base).map((x) => x.user)).size,
-      modes: Object.fromEntries(Object.entries(modes).map(([m, res]) => [m, { score: res.lab.score, testers: res.testers, fps: res.gta.fps ?? null, render: res.gta.render ?? null }])),
+      modes: Object.fromEntries(Object.entries(modes).map(([m, { features, ...res }]) => [m, { score: res.lab.score, fps: res.gta.fps ?? null, render: res.gta.render ?? null, ...res }])),
     };
   }
   return {
@@ -571,23 +576,78 @@ export function scoreBuilds({ reports, users = {}, now = Date.now(), config = {}
 
 // ---------- 6. Points and levels ----------
 
-export const POINTS = { report: 10, screenshot: 10, log: 25, pioneer: 5, accurate: 10 };
+// A plain report's points depend on how many testers the build already has in the ray-tracing mode tested
+// (owner, 2026-12-01: the most for new builds, progressively less for builds tested enough). See testerPoints.
+// Evidence and accuracy bonuses are the same on every build. `report` and `needsTesters` are the pre-2026-12-01
+// pair, kept adding up to newBuild for pages cached from before (app.js and lab-app.js used to add them up).
+export const POINTS = { newBuild: 20, floor: 2, screenshot: 10, log: 25, accurate: 10, report: 10, needsTesters: 10 };
+
+// Testers in one ray-tracing mode at which a build counts as tested enough. Checked on the 2026-11-30 scoring
+// runs: the engine's fps range shrinks as 0.47 / √testers (in log fps, the same at every size), so with
+// fidelity's spread on top a typical playable build's score is within about ±5 points (95%) at 25 testers,
+// ±3.7 at 50, ±2.6 at 100 and ±1.8 at 200. Past 100, each report adds little.
+export const LAB_ENOUGH_TESTERS = 100;
+// A plain report's points for a mode that already has `testers` testers: POINTS.newBuild while the build is
+// short of LAB_MIN_TESTERS (it isn't on the bar yet), then halving each time its testers double, never under
+// POINTS.floor: 20 under 25, 10 at 50, 5 at 100, 3 at 200, 2 from about 250.
+export function testerPoints(testers) {
+  const n = Math.max(0, Number(testers) || 0);
+  if (n < LAB_MIN_TESTERS) return POINTS.newBuild;
+  return Math.max(POINTS.floor, Math.round((POINTS.newBuild * LAB_MIN_TESTERS) / n));
+}
+
+// Known issues staff have confirmed with a build's team, shown as a yellow note on its cards (homepage race,
+// Lab page), in the report form and in its Stats view. `mode`: the RT mode the issue is about ('on', 'off'),
+// or null for the whole build. Scores are untouched. Remove an entry once the team says it's fixed.
+export const LAB_NOTICES = {
+  // Owner, 2026-12-01, after talking to the Whiplash team.
+  'whiplash-nvidia': {
+    mode: 'off',
+    text: {
+      en: 'Known issue: the Whiplash team says this build has problems with ray tracing off. Its RT-off numbers may not show how it really runs, so test with RT on if you can.',
+      es: 'Problema conocido: el equipo de Whiplash dice que esta versión tiene fallos con el trazado de rayos desactivado. Sus cifras con RT desactivado pueden no reflejar cómo funciona de verdad; si puedes, pruébala con RT activado.',
+      'pt-BR': 'Problema conhecido: a equipe do Whiplash diz que esta versão tem problemas com o ray tracing desligado. Os números com RT desligado podem não mostrar como ela roda de verdade; se puder, teste com RT ligado.',
+    },
+  },
+};
+export const labNotice = (id, lang = 'en') => {
+  const n = LAB_NOTICES[id];
+  return n ? { mode: n.mode ?? null, text: n.text[lang] || n.text.en } : null;
+};
+
+// A build needs this many testers in one ray-tracing mode before that mode's score counts: on the site's main
+// bar, its avatars and the race's ranks (owner asked for a minimum, 2026-11-30). With fewer, one keen group or a
+// small brigade could put a build at the top of the site.
+export const LAB_MIN_TESTERS = 25;
+// Testers in one ray-tracing mode of a community.json build entry, as the site counts them ('' or null: the
+// build's busiest mode). The main entry is the build's better-scoring mode (`rt`).
+export function modeTesters(entry, mode) {
+  if (!entry) return 0;
+  if (mode !== 'on' && mode !== 'off') return Math.max(modeTesters(entry, 'on'), modeTesters(entry, 'off'));
+  const m = entry.modes?.[mode];
+  return (entry.rt === mode ? m?.testers ?? entry.testers : m?.testers) || 0;
+}
+export const needsTesters = (entry, mode) => modeTesters(entry, mode) < LAB_MIN_TESTERS;
 // What each Fluxer role needs. Levels need reliability as well as points, so a pile of made-up reports
-// earns points but never the perks. A level is lost again if reliability drops below its bar.
+// earns points but never the perks. A level is lost again if reliability drops below its bar. The API compares
+// reliability with the typical active tester's (statsFor in functions/api/lab), so 1.0 is typical.
 export const LEVELS = [
   { level: 0, key: 'visitor', name: 'Visitor', needs: {} },
   { level: 1, key: 'tester', name: 'Tester', needs: { specs: true } },
   // 2026-11-30: three typed-in reports were enough, and the first day's Trusted Testers included people who
   // nominated joke builds. Requiring 2 reports with evidence stopped almost everyone (most testers can't take
-  // 4K screenshots), so the owner made evidence optional but worth more: 50 points means 3 reports with 2
-  // screenshots, 5 plain reports, or plain reports that hold up against everyone else's (+10 each).
+  // 4K screenshots), so the owner made evidence optional but worth more. Since 2026-12-01 a plain report earns
+  // 2 to 20 (testerPoints), so 50 points means 3 reports on builds that need testers, or more on busy ones, or
+  // reports with screenshots or that hold up against everyone else's (+10 each).
   { level: 2, key: 'trusted', name: 'Trusted Tester', needs: { specs: true, builds: 3, points: 50, reliability: 0.6 } },
   { level: 3, key: 'veteran', name: 'Veteran Tester', needs: { specs: true, builds: 8, reports: 15, evidence: 3, reliability: 0.75, points: 300 } },
   { level: 4, key: 'lead', name: 'Lab Lead', needs: { specs: true, builds: 15, reports: 50, evidence: 10, reliability: 0.85, points: 1000 } },
 ];
 
-export function reportPoints({ evidence = 0, pioneer = false }) {
-  return POINTS.report + (evidence >= 2 ? POINTS.log : evidence >= 1 ? POINTS.screenshot : 0) + (pioneer ? POINTS.pioneer : 0);
+export const evidencePoints = (evidence = 0) => (evidence >= 2 ? POINTS.log : evidence >= 1 ? POINTS.screenshot : 0);
+// base: the plain report's points, testerPoints(testers in that mode) for a new report.
+export function reportPoints({ evidence = 0, base = POINTS.newBuild }) {
+  return base + evidencePoints(evidence);
 }
 
 // stats: { specs, builds (distinct builds reported), reports, evidence (reports with evidence), days, reliability, points }
@@ -618,7 +678,7 @@ export function nextLevelGap(stats, atLeast = 0) {
   if ((stats.days || 0) < (n.days || 0)) gap.push(`${Math.ceil(n.days - stats.days)} more days in the server`);
   const pointsBefore = gap.length;
   more(stats.points, n.points || 0, 'point', 'points');
-  if (gap.length > pointsBefore) gap[gap.length - 1] += ` (a report earns ${POINTS.report}, +${POINTS.screenshot} with a screenshot, +${POINTS.log} with a frame-time log)`;
+  if (gap.length > pointsBefore) gap[gap.length - 1] += ` (a report earns ${POINTS.newBuild} on a build that needs testers, down to ${POINTS.floor} on one with hundreds; +${POINTS.screenshot} with a screenshot, +${POINTS.log} with a frame-time log)`;
   if ((stats.reliability ?? 1) < (n.reliability || 0)) gap.push('reports closer to what others with similar PCs see');
   return { next, gap };
 }
