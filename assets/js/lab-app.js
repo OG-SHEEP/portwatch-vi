@@ -1,7 +1,7 @@
 // PortWatch Lab page (lab/index.html): builds being tested, the report form, specs, nominations, profile.
 // Talks to functions/api/lab (same site) and reads the scores from data/community.json (the main bar and the race on the homepage since 2026-11-30).
-import { GPUS, CPUS, parseDxDiag, parseFrameLog } from './lab-hardware.js';
-import { LADDER, LADDER_LABELS, PICTURE_STEPS, FEATURES, SETTINGS_RULE, UPSCALERS, LAB_TRACKS, RT_CHOICES, FIDELITY_FULL_FPS, POINTS, LAB_MIN_TESTERS, LAB_ENOUGH_TESTERS, modeTesters, needsTesters, testerPoints, labNotice, checkReport } from './lab-engine.js';
+import { GPUS, CPUS, parseDxDiag, parseFrameLog, parseBenchmarkSummary, LOG_RULE } from './lab-hardware.js';
+import { LADDER, LADDER_LABELS, PICTURE_STEPS, FEATURES, SETTINGS_RULE, UPSCALERS, LAB_TRACKS, RT_CHOICES, FIDELITY_FULL_FPS, POINTS, LAB_MIN_TESTERS, LAB_ENOUGH_TESTERS, modeTesters, modeMissing, modeCounts, modeToGo, LAB_PART_MARKS, testerPoints, labNotice, labGpus, labSystems, labSystemMark, checkReport } from './lab-engine.js';
 import { openStats, statsOpenFor, closeStats, ago } from './lab-stats.js';
 
 const $ = (s, el = document) => el.querySelector(s);
@@ -25,6 +25,10 @@ const ICON = {
   check: svg('<path d="M20 6 9 17l-5-5"/>'),
   cross: svg('<path d="M18 6 6 18M6 6l12 12"/>'),
 };
+// The parts of a score a build still lacks (modeMissing): their mark, short name on the card and full name.
+const PART_ICON = Object.fromEntries(Object.entries(LAB_PART_MARKS).map(([k, d]) => [k, svg(d)]));
+const PART_SHORT = { perf: 'Frame rate', render: 'Fidelity', memory: 'Memory' };
+const PART_NAMES = Object.fromEntries(LAB_TRACKS.map((tr) => [tr.key, tr.label]));
 // A ladder step's name without its explanation: "In the world (drawn, however broken)" → "In the world".
 const stepName = (k) => String(LADDER_LABELS[k] || k).replace(/\s*\(.*\)$/, '');
 const stepHint = (k) => String(LADDER_LABELS[k] || '').match(/\((.*)\)$/)?.[1] || '';
@@ -119,7 +123,8 @@ const pct = (v) => `${Math.round(v * 100)}%`;
 const NEED_EARN = POINTS.newBuild;
 const CURVE = `Builds with fewer testers pay more: ${POINTS.newBuild} points under ${LAB_MIN_TESTERS} testers in the RT mode you test, ${testerPoints(LAB_ENOUGH_TESTERS)} at ${LAB_ENOUGH_TESTERS}, never under ${POINTS.floor}.`;
 const needTip = `A report here earns ${NEED_EARN} points, the most any build pays, while the build has under ${LAB_MIN_TESTERS} testers in that RT mode, and ${POINTS.screenshot} more with a 4K screenshot.`;
-const isShort = (b) => needsTesters(state.community?.builds?.[b.id], '');
+// Not on the site's bar yet: no RT mode has LAB_MIN_TESTERS testers and every part of its score measured (modeCounts).
+const isShort = (b) => !modeCounts(state.community?.builds?.[b.id], '');
 // What a plain report on build `id` earns now in each RT mode.
 const pointsFor = (id) => {
   const entry = state.community?.builds?.[id];
@@ -132,11 +137,29 @@ const shownPoints = (id) => {
   const noted = labNotice(id)?.mode;
   return Math.max(...['off', 'on'].filter((m) => m !== noted).map((m) => pts[m]));
 };
+// The systems and graphics-card brands a build runs on, from testers' reports (labSystems and labGpus in
+// lab-engine.js), as on the homepage: a chip for each, struck through where it runs badly; figures in the tooltips.
+function runsTags(id) {
+  const entry = state.community?.builds?.[id];
+  const chip = (g, few, cls, cards, mark = '') => {
+    const on = cards ? ' cards' : '';
+    const note = few.map((v) => `Not enough reports from ${v}${on} yet.`).join(' ');
+    const tip = g.only ? `Runs on ${g.name} only.`
+      : g.assumed ? `Counted as a ${g.name} build: fewer than 5 reports from ${g.name} yet to measure it.`
+      : g.works ? `Runs on ${g.name}${on}: ${g.fps} fps with RT ${g.mode}, from ${g.reports} reports.`
+      : `Runs badly on ${g.name}${on}: ${g.fps} fps with RT ${g.mode} from ${g.reports} reports, against ${g.best.fps} fps on ${g.best.name}${on}.`;
+    return `<span class="${cls}${g.works ? '' : ' is-poor'}" title="${esc(note ? `${tip} ${note}` : tip)}">${mark}<span>${esc(g.name)}</span></span>`;
+  };
+  const os = labSystems(entry, id), gpu = labGpus(entry);
+  return os.cards.map((g) => chip(g, os.few, `plat-tag plat-${g.name.toLowerCase()}`, false, labSystemMark(g.name))).join('')
+    + gpu.cards.map((g) => chip(g, gpu.few, `gpu-tag gpu-${g.name.toLowerCase()}`, true)).join('');
+}
 function renderBuilds() {
   const c = state.community?.builds || {};
   // Open builds by the points a report earns, most first (owner, 2026-12-01), so the builds that need testers
-  // lead. Among equal points, those still short of LAB_MIN_TESTERS first, most testers first (closest to the
-  // bar), then by best score. Nominations: closest to opening first. Newest first breaks ties (the API's own order).
+  // lead. Among equal points, the best score so far first (owner, 2026-12-01: the most promising untested builds
+  // get testers first), then those not on the bar yet, closest to it first (fewest reports to go, then most
+  // testers). Nominations: closest to opening first. Newest first breaks ties (the API's own order).
   const scoreOf = (b) => c[b.id]?.lab?.score ?? -1;
   const trusted = Boolean(state.me?.signedIn && state.me.user.level.level >= 2);
   const flagButton = (b) => ((state.me?.flagged || []).includes(b.id)
@@ -144,9 +167,9 @@ function renderBuilds() {
     : `<button class="btn icon" type="button" data-flag="${esc(b.id)}" data-name="${esc(b.name)}" title="Flag this build" aria-label="Flag ${esc(b.name)}">${ICON.flag}</button>`);
   const paid = new Map(state.builds.map((b) => [b.id, shownPoints(b.id)]));
   const testing = state.builds.filter((b) => b.status === 'testing')
-    .sort((a, b) => paid.get(b.id) - paid.get(a.id) || isShort(b) - isShort(a)
-      || (isShort(a) ? modeTesters(c[b.id], '') - modeTesters(c[a.id], '') : scoreOf(b) - scoreOf(a))
-      || scoreOf(b) - scoreOf(a) || (b.testers || 0) - (a.testers || 0) || (b.created_at || 0) - (a.created_at || 0));
+    .sort((a, b) => paid.get(b.id) - paid.get(a.id) || scoreOf(b) - scoreOf(a) || isShort(b) - isShort(a)
+      || (isShort(a) ? modeToGo(c[a.id], '') - modeToGo(c[b.id], '') || modeTesters(c[b.id], '') - modeTesters(c[a.id], '') : 0)
+      || (b.testers || 0) - (a.testers || 0) || (b.created_at || 0) - (a.created_at || 0));
   // Endorsement points, as the API counts them to open a build (an older cached answer has only the head count).
   const pointsOf = (b) => b.endorse_points ?? b.endorsements ?? 0;
   const waiting = state.builds.filter((b) => b.status === 'nominated')
@@ -192,14 +215,36 @@ function renderBuilds() {
         <span class="ladder-name">${esc(stepName(reached))}</span>${r.worksShare ? `<span class="muted small">${pct(r.worksShare)} of PCs</span>` : ''}
       </div>` : '';
     const short = isShort(b);
-    const have = modeTesters(entry, '');
-    const needMeter = short ? `<div class="need-meter" title="${esc(`Needs ${LAB_MIN_TESTERS} testers in one RT mode to go on the site's bar`)}">
-        <span class="need-track"><i style="width:${Math.min(100, (have / LAB_MIN_TESTERS) * 100)}%"></i></span>
-        <span><b>${have}</b>/${LAB_MIN_TESTERS} testers to rank</span>
-      </div>` : '';
+    // One meter per RT mode; the one closest to counting (modeToGo, and not about a known issue) is outlined with
+    // how many reports it still needs, so testers who can choose go where a report ranks the build soonest (as
+    // on the homepage). A mode with its testers whose score still lacks a part shows a tick and one chip per
+    // missing part instead of "n/25".
+    const count = (m) => modeTesters(entry, m);
+    const noted = labNotice(b.id)?.mode;
+    const next = ['on', 'off'].filter((m) => m !== noted && count(m) > 0).sort((x, y) => modeToGo(entry, x) - modeToGo(entry, y) || count(y) - count(x))[0];
+    const needMeter = short ? `<div class="need-meters">${['on', 'off'].map((m) => {
+        const n = count(m);
+        const missing = modeMissing(entry, m);
+        const left = modeToGo(entry, m);
+        const toGo = m === next ? `<span class="need-next" title="${esc(`At least ${left} more ${left === 1 ? 'report' : 'reports'} and RT ${m} goes on the site's bar.`)}">${left} to go</span>` : '';
+        const lacks = missing.map((p) => PART_NAMES[p.part]).join(', ');
+        if (n >= LAB_MIN_TESTERS) {
+          const parts = missing.map((p) => `<span class="need-part" title="${esc(`${PART_NAMES[p.part]}: about ${p.need || 1} more ${(p.need || 1) === 1 ? 'report that measures' : 'reports that measure'} it${p.cards ? `, from at least ${p.cards} more kinds of graphics card` : ''}, and this part counts. Until then it counts as 0, so the score would show too low.`)}">${PART_ICON[p.part]}${esc(PART_SHORT[p.part])}${p.need ? `<b>${p.need}</b>` : ''}</span>`).join('');
+          return `<div class="need-meter is-parts${m === next ? ' is-next' : ''}">
+            <span class="need-mode">RT ${m}</span>
+            <span class="need-ok" title="${esc(`RT ${m}: ${n} testers, enough (it needs ${LAB_MIN_TESTERS}). What's left is part of its score.`)}">${ICON.check}${n}</span>
+            ${parts}${toGo}
+          </div>`;
+        }
+        return `<div class="need-meter${m === next ? ' is-next' : ''}" title="${esc(`RT ${m}: ${n} of ${LAB_MIN_TESTERS} testers${lacks ? `, and its score still lacks ${lacks}` : ''}. At least ${left} more ${left === 1 ? 'report' : 'reports'} and the build goes on the site's bar.`)}">
+          <span class="need-mode">RT ${m}</span>
+          <span class="need-track"><i style="width:${Math.min(100, (n / LAB_MIN_TESTERS) * 100)}%"></i></span>
+          <span><b>${n}</b>/${LAB_MIN_TESTERS}</span>${toGo}
+        </div>`;
+      }).join('')}</div>` : '';
     const pts = pointsFor(b.id);
     const shown = paid.get(b.id);
-    const ptsTip = short ? needTip : `A report now earns ${pts.off} points with RT off and ${pts.on} with RT on, plus ${POINTS.screenshot} with a 4K screenshot. ${CURVE}`;
+    const ptsTip = short && shown >= NEED_EARN ? needTip : `A report now earns ${pts.off} points with RT off and ${pts.on} with RT on, plus ${POINTS.screenshot} with a 4K screenshot. ${CURVE}`;
     const chips = r ? [
       `<span class="chip" title="${esc(`${r.testers} testers: ${modeTesters(entry, 'off')} with RT off, ${modeTesters(entry, 'on')} with RT on`)}">${ICON.users}${r.testers}</span>`,
       `<span class="chip" title="${esc(`${r.withEvidence} RT ${r.rt} ${r.withEvidence === 1 ? 'report' : 'reports'} with a screenshot or frame-time log`)}">${ICON.camera}${r.withEvidence}</span>`,
@@ -212,7 +257,7 @@ function renderBuilds() {
     return `<article class="card bcard${short ? ' need' : ''}">
       <div class="b-top">
         <div class="b-id">
-          <h3>${esc(b.name)}${b.repo ? ` <a class="b-repo" href="https://github.com/${esc(b.repo)}" target="_blank" rel="noopener nofollow" title="github.com/${esc(b.repo)}" aria-label="${esc(b.name)} on GitHub">${ICON.gh}</a>` : ''}</h3>
+          <h3>${esc(b.name)}${b.repo ? ` <a class="b-repo" href="https://github.com/${esc(b.repo)}" target="_blank" rel="noopener nofollow" title="github.com/${esc(b.repo)}" aria-label="${esc(b.name)} on GitHub">${ICON.gh}</a>` : ''}${runsTags(b.id)}</h3>
           ${ladder}
         </div>
         ${score}
@@ -361,7 +406,7 @@ function renderReportForm() {
   $('#shot-earn').textContent = `+${POINTS.screenshot}`;
   $('#shot-earn').title = `A checked 4K screenshot adds ${POINTS.screenshot} points`;
   $('#log-earn').textContent = `+${POINTS.log}`;
-  $('#log-earn').title = `A frame-time log adds ${POINTS.log} points and counts for more in the score`;
+  $('#log-earn').title = `A frame-time log adds ${POINTS.log} points and counts for more in the score. Our server checks its frames, and one recording backs one report.`;
   $('#picture').innerHTML = PICTURE_STEPS.map((s) => `<label><input type="radio" name="picture" value="${s.v}"> ${esc(s.label)}</label>`).join('');
   $('#features').innerHTML = FEATURES.map((ft) => `<span>${esc(ft.label)}</span><span class="seg">${[['1', 'Yes'], ['0.5', 'Partly'], ['0', 'No'], ['', 'Not sure']].map(([v, l]) => `<label><input type="radio" name="f_${ft.key}" value="${v}" ${v === '' ? 'checked' : ''}>${l}</label>`).join('')}</span>`).join('');
   // What this report will earn, once the build and RT mode are picked (the API pays the same: testerPoints),
@@ -385,16 +430,30 @@ function renderReportForm() {
   const syncWorld = () => { const k = f.reached.value; $('#world-only').classList.toggle('hidden', LADDER.indexOf(k) < LADDER.indexOf('world')); };
   $$('input[name=reached]', f).forEach((r) => r.addEventListener('change', syncWorld));
   syncWorld();
+  // Empty frame-rate and time boxes are filled in from a log or a benchmark summary; what the tester typed stays.
+  const fill = (el, v) => { if (!el.value && v != null && Number.isFinite(+v)) el.value = v; };
   f.log.onchange = async () => {
     state.log = null;
     const file = f.log.files[0];
     if (!file) { $('#log-out').textContent = ''; return; }
     try {
-      const log = parseFrameLog(await file.text(), file.name);
-      state.log = log;
-      $('#log-out').innerHTML = `Read ${log.frames.toLocaleString()} frames over ${log.seconds} s from <b>${esc(log.app)}</b>: average <b>${log.avg} fps</b>, 1% low ${log.low1} fps.${log.generated > 0.01 ? ' <b class="bad">It shows generated frames: frame generation was on, so this can\'t be used.</b>' : ''}`;
-      if (!f.fpsAvg.value) f.fpsAvg.value = log.avg;
-      if (!f.fpsLow.value) f.fpsLow.value = log.low1;
+      const text = await file.text();
+      // MSI Afterburner's Benchmark.txt (a tester sent one on 2026-12-01 after a 10-minute run and only got "no
+      // frame-time column"): it has the run's totals but not its frames, so it fills the boxes and says why it
+      // isn't a log.
+      const sum = parseBenchmarkSummary(text);
+      if (sum) {
+        fill(f.fpsAvg, sum.avg); fill(f.fpsLow, sum.low1 ?? sum.min); fill(f.fpsMax, sum.max);
+        fill(f.minutes, Math.max(1, Math.round(sum.seconds / 60)));
+        $('#log-out').innerHTML = `This is ${esc(sum.source)}'s benchmark summary: ${sum.frames.toLocaleString()} frames over ${Math.round(sum.seconds / 60)} min from <b>${esc(sum.app)}</b>, average <b>${sum.avg} fps</b>${sum.low1 != null ? `, 1% low ${sum.low1} fps` : ''}. Its numbers are in the frame-rate boxes. <span class="bad">It only has totals, not each frame's time, so it can't count as a frame-time log (+${POINTS.log}).</span> For that, record the same run with CapFrameX or PresentMon (both free) and pick their file here.`;
+        f.log.value = '';
+        return;
+      }
+      const log = parseFrameLog(text, file.name);
+      const short = log.seconds < LOG_RULE.minSeconds;
+      if (!short) state.log = log;
+      $('#log-out').innerHTML = `Read ${log.frames.toLocaleString()} frames over ${log.seconds} s from <b>${esc(log.app)}</b>: average <b>${log.avg} fps</b>, 1% low ${log.low1} fps.${log.generated > 0.01 ? ' <b class="bad">It shows generated frames: frame generation was on, so this can\'t be used.</b>' : ''}${short ? ` <span class="bad">That's under ${LOG_RULE.minSeconds} seconds of play, so it can't count as a log. Capture a minute or more.</span>` : ' Our server checks every frame when you send the report.'}`;
+      fill(f.fpsAvg, log.avg); fill(f.fpsLow, log.low1);
     } catch (e) { $('#log-out').innerHTML = `<span class="bad">${esc(e.message)}</span>`; }
   };
   const routeBuild = location.hash.match(/^#report\/([a-z0-9-]+)/)?.[1];
@@ -411,11 +470,13 @@ function renderReportForm() {
       vramUsed: num(f.vramUsed), vramOut: f.vramOut.checked, ramUsed: num(f.ramUsed), ramOut: f.ramOut.checked,
       picture: f.picture.value === '' ? null : Number(f.picture.value),
       features: Object.fromEntries(FEATURES.map((ft) => [ft.key, f[`f_${ft.key}`].value === '' ? null : Number(f[`f_${ft.key}`].value)]).filter(([, v]) => v != null)),
-      screenshot: f.screenshot.value.trim() || null, note: f.note.value, log: state.log,
+      screenshot: f.screenshot.value.trim() || null, note: f.note.value,
+      // The frames themselves: the API works the log's numbers out again and doesn't take ours (2026-12-01).
+      log: state.log ? { app: state.log.app, times: state.log.times, kinds: state.log.kinds } : null,
     };
     // Same checks as the server, before sending, so mistakes show at once.
     const rig = (state.me?.rigs || []).find((r) => r.id === body.rig);
-    const pre = checkReport({ ...body, rig: rig ? { gpu: rig.gpu, gpuVram: rig.gpu_vram, cpu: rig.cpu, ram: rig.ram } : {} });
+    const pre = checkReport({ ...body, log: state.log, rig: rig ? { gpu: rig.gpu, gpuVram: rig.gpu_vram, cpu: rig.cpu, ram: rig.ram } : {} });
     if (!body.build) pre.issues.unshift({ t: 'Pick the build you tested.', hard: true });
     $('#report-issues').innerHTML = pre.issues.map((i) => `<li class="${i.hard ? 'hard' : ''}">${esc(i.t)}</li>`).join('');
     if (!body.build || !pre.ok) return;
@@ -480,7 +541,6 @@ function renderMe() {
     if (needs.reports) bar('Reports', s.reports, needs.reports);
     if (needs.evidence) bar('With evidence', s.evidence, needs.evidence);
     if (needs.points) bar('Points', s.points ?? m.user.points, needs.points);
-    if (needs.reliability) rows.push({ label: 'Accuracy', ok: !m.next.gap.some((g) => /closer/.test(g)), tip: 'Your reports land close to what testers with similar PCs see' });
     next = `<h2>Next: ${esc(m.next.next.name)}</h2><div class="lvl-bars">${rows.map((r) => (r.need
       ? `<div class="trk${r.have >= r.need ? ' done' : ''}"><span>${esc(r.label)}</span><span class="bar"><i style="width:${(r.have / r.need) * 100}%"></i></span><span class="val"><span><b>${r.have}</b>/${r.need}</span></span></div>`
       : `<div class="trk${r.ok ? ' done' : ''}"${r.tip ? ` title="${esc(r.tip)}"` : ''}><span>${esc(r.label)}</span><span class="mark">${r.ok ? ICON.check : ICON.cross}</span><span class="val"></span></div>`)).join('')}</div>`;
@@ -500,11 +560,10 @@ function renderMe() {
       <div class="stat"><b>${s.evidence ?? 0}</b><span>with evidence</span></div>
     </div>
     ${next}
-    <div class="earn-legend" title="${esc(`${CURVE} A corrected report keeps what it first earned. Levels also need your reports to hold up against everyone else's.`)}">
+    <div class="earn-legend" title="${esc(`${CURVE} A corrected report keeps what it first earned. Matching other testers' numbers earns nothing: report what your own PC did.`)}">
       <span class="chip">Report <b>${POINTS.newBuild}→${POINTS.floor}</b></span>
       <span class="chip">${ICON.camera}Screenshot <b>+${POINTS.screenshot}</b></span>
       <span class="chip">${ICON.log}Frame-time log <b>+${POINTS.log}</b></span>
-      <span class="chip">${ICON.check}Close to similar PCs <b>+${POINTS.accurate}</b></span>
     </div>
     <h2>Your reports</h2>
     ${m.reports.length ? `<table class="my-reports"><thead><tr><th>#</th><th>Build</th><th>When</th><th class="num">Points</th><th class="num">Evidence</th></tr></thead><tbody>${m.reports.map((r) => `<tr><td class="muted">${r.id}</td><td>${esc(r.build_name)}</td><td>${esc(when(r.at))}</td><td class="num">${r.points + r.bonus || `<span class="muted" title="Back with the next scoring run">${ICON.clock}</span>`}</td><td class="num ev" title="${ev[r.evidence]?.title || ''}">${ev[r.evidence]?.html || ''}</td></tr>`).join('')}</tbody></table>` : '<p class="muted">None yet.</p>'}
