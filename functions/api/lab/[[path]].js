@@ -16,15 +16,17 @@
 //   LAB_ADMIN_TOKEN                          another long random string, shared with the bot and the GitHub Action
 //   optional: FLUXER_API (default https://fluxer.com/api/v1), FLUXER_AUTHORIZE_URL, LAB_INVITE_URL,
 //             LAB_WEBHOOK_NOMINATIONS, LAB_WEBHOOK_TESTING, LAB_WEBHOOK_STAFF (webhook URLs for those channels)
-import { checkReport, reportPoints, evidencePoints, testerPoints, modeTesters, levelFor, nextLevelGap, evidenceSizeOk, osFamily, LEVELS, POINTS, SETTINGS_RULE, LADDER, PICTURE_STEPS, FEATURES } from '../../../assets/js/lab-engine.js';
+import { checkReport, reportPoints, evidencePoints, testerPoints, modeTesters, levelFor, nextLevelGap, evidenceSizeOk, osFamily, LEVELS, POINTS, MOD_ANSWER_POINTS, MOD_ANSWERS_PAID, SETTINGS_RULE, LADDER, PICTURE_STEPS, FEATURES } from '../../../assets/js/lab-engine.js';
 import { findGpu, findCpu, frameStats, framePrints, LOG_RULE } from '../../../assets/js/lab-hardware.js';
+import { MOD_CATEGORY_KEYS, MOD_FLAG_REASONS, modCategory } from '../../../assets/js/mods-shared.js';
 
 const DAY = 864e5;
 const ENDORSEMENTS_NEEDED = 5; // Trusted Testers count 1, Veterans and Lab Leads 2
-// report: saved reports in 24 hours, counted from the reports table in submitReport (a resend that replaces a
-// report doesn't add one). reportTry: every press of Send, a looser cap against hammering. Until 2026-11-30 the
+// report: new reports in 24 hours, counted from the reports table in submitReport by first send (a resend that
+// replaces a report, such as an update to a newer version, doesn't add one, then or later). reportTry: every press of Send, a looser cap against hammering. Until 2026-11-30 the
 // 20 counted every attempt, and tester kc01 was stopped after 4 saved reports.
-const LIMITS = { report: [20, DAY], reportTry: [60, DAY], nominate: [3, DAY], endorse: [30, DAY], rig: [10, DAY], flag: [10, DAY] };
+const LIMITS = { report: [20, DAY], reportTry: [60, DAY], nominate: [3, DAY], endorse: [30, DAY], rig: [10, DAY], flag: [10, DAY],
+  modNominate: [3, DAY], modLike: [120, DAY], modWorks: [60, DAY], modComment: [20, DAY] };
 
 // ---------- small helpers ----------
 
@@ -224,7 +226,9 @@ async function login(req, env) {
   const url = new URL(req.url);
   const state = randomToken(16), verifier = randomToken(48);
   const challenge = b64u(await crypto.subtle.digest('SHA-256', enc.encode(verifier)));
-  const next = (url.searchParams.get('next') || '/lab/').startsWith('/lab/') ? url.searchParams.get('next') || '/lab/' : '/lab/';
+  // Back to the Lab, or to the mods catalogue when the sign-in started there (2026-12-08).
+  const wanted = url.searchParams.get('next') || '/lab/';
+  const next = /^\/(lab|mods)\/(?!\/)/.test(wanted) ? wanted : '/lab/';
   const auth = new URL(env.FLUXER_AUTHORIZE_URL || `${api(env)}/oauth2/authorize`);
   Object.entries({ response_type: 'code', client_id: env.FLUXER_CLIENT_ID, redirect_uri: `${url.origin}/api/lab/callback`, scope: 'identify', state, code_challenge: challenge, code_challenge_method: 'S256' })
     .forEach(([k, v]) => auth.searchParams.set(k, v));
@@ -270,15 +274,25 @@ async function me(req, env) {
     WHERE r.user_id = ? ORDER BY r.at DESC LIMIT 50`).bind(user.id).all();
   const stats = await statsFor(env, user);
   // What they've endorsed and flagged, so the builds list shows "Take back" and "Flagged" on those.
-  await ensureFlags(env);
-  const [endorsed, flagged] = await env.LAB_DB.batch([
+  await Promise.all([ensureFlags(env), ensureMods(env)]);
+  const [endorsed, flagged, modEndorsed, modLiked, modWorks, modFlagged, modDev] = await env.LAB_DB.batch([
     env.LAB_DB.prepare('SELECT build_id FROM endorsements WHERE user_id = ?').bind(user.id),
     env.LAB_DB.prepare('SELECT build_id FROM flags WHERE user_id = ?').bind(user.id),
+    // The mods catalogue's own marks (mods/): endorsed, liked, "worked on this port" answers, flagged.
+    env.LAB_DB.prepare('SELECT mod_id FROM mod_endorsements WHERE user_id = ?').bind(user.id),
+    env.LAB_DB.prepare('SELECT mod_id FROM mod_likes WHERE user_id = ?').bind(user.id),
+    env.LAB_DB.prepare('SELECT mod_id, build_id, works FROM mod_works WHERE user_id = ?').bind(user.id),
+    env.LAB_DB.prepare('SELECT mod_id FROM mod_flags WHERE user_id = ?').bind(user.id),
+    env.LAB_DB.prepare('SELECT mod_id, comment FROM mod_devs WHERE user_id = ?').bind(user.id),
   ]);
+  const ids = (r) => (r.results || []).map((x) => x.mod_id);
   return json({
     signedIn: true,
     banned: await banReason(env, user.id), // null, or the reason ('' if none): the page says they can't send
     endorsed: (endorsed.results || []).map((r) => r.build_id), flagged: (flagged.results || []).map((r) => r.build_id),
+    mods: { endorsed: ids(modEndorsed), liked: ids(modLiked), flagged: ids(modFlagged),
+      works: (modWorks.results || []).map((w) => ({ mod: w.mod_id, build: w.build_id, works: Boolean(w.works) })),
+      dev: (modDev.results || []).map((d) => ({ mod: d.mod_id, comment: d.comment || '' })) },
     user: { id: user.id, name: user.name, points: user.points, level: LEVELS[user.level], joinedAt: user.joined_at },
     next: nextLevelGap(stats, user.level), stats,
     rigs: rigs.results || [], reports: reports.results || [], rule: SETTINGS_RULE,
@@ -323,6 +337,35 @@ function ensureSource(env) {
   sourceReady ||= env.LAB_DB.prepare('ALTER TABLE builds ADD COLUMN source TEXT').run()
     .catch((e) => { if (!/duplicate column/i.test(String(e?.message || e))) { sourceReady = null; throw e; } });
   return sourceReady;
+}
+
+// ---------- the public lists, kept at the edge ----------
+// /builds and /mods are read by every visitor, and each read used to go to the database. On 2026-12-08 a flood of
+// ~100 requests a second on /mods overloaded it and about half the Lab's calls failed. Now each Cloudflare location
+// keeps a copy for a minute. The copy is held for an hour, so if the database fails the last one is still served.
+// A change made through the API drops the copies at that location (dropLists), so whoever made it sees it at once.
+const LIST_TTL = 60e3;
+const listKey = (req, path) => new Request(new URL(`/api/lab/_list/${path}`, req.url).toString());
+async function cachedList(req, env, ctx, path, make) {
+  const cache = globalThis.caches?.default;
+  const key = listKey(req, path);
+  const reply = (body, source) => new Response(body, { headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'public, max-age=60', 'X-Lab-Cache': source } });
+  let old = null;
+  try { old = (cache && await cache.match(key)) || null; } catch { /* a cache problem must not stop the answer */ }
+  const at = Date.now();
+  if (old && at - Number(old.headers.get('X-Lab-At')) < LIST_TTL) return reply(old.body, 'cache');
+  let body;
+  try { body = await (await make(req, env)).text(); } catch (err) {
+    if (old) return reply(old.body, 'old');
+    throw err;
+  }
+  if (cache) ctx.waitUntil(cache.put(key, new Response(body, { headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'public, max-age=3600', 'X-Lab-At': String(at) } })).catch(() => {}));
+  return reply(body, 'fresh');
+}
+async function dropLists(req, res) {
+  const cache = globalThis.caches?.default;
+  if (cache && res.ok) await Promise.all(['builds', 'mods'].map((p) => cache.delete(listKey(req, p)))).catch(() => {});
+  return res;
 }
 
 // endorse_points is what opens a build (endorse()): Veterans and up count 2, untrusted testers nothing. The Lab
@@ -392,6 +435,15 @@ function ensureLogPrints(env) {
     .catch((e) => { printsReady = null; throw e; });
   return printsReady;
 }
+// When a report was first sent (ms). `at` moves to the latest send, so without this a report updated to a newer
+// version of the build counted against the daily limit again. Since 2026-12-07; the column is added on first use,
+// and older rows (null) fall back to `at`.
+let firstAtReady = null;
+function ensureFirstAt(env) {
+  firstAtReady ||= env.LAB_DB.prepare('ALTER TABLE reports ADD COLUMN first_at INTEGER').run()
+    .catch((e) => { if (!/duplicate column/i.test(String(e?.message || e))) { firstAtReady = null; throw e; } });
+  return firstAtReady;
+}
 // A report's key in log_prints: one per tester, build, PC and RT mode, like the reports table's own.
 const logKey = (userId, buildId, rigId, rt) => `${userId}|${buildId}|${rigId}|${rt}`;
 
@@ -431,12 +483,14 @@ async function submitReport(req, env, user, ctx) {
     if (logWhy) { report.log = null; prints = []; check = checkReport(report); }
   }
   if (logWhy) report.logRefused = logWhy;
-  // The daily limit counts saved reports: the tester's reports sent in the last 24 hours, leaving out the one this
-  // send would replace (same build, PC and RT mode), so correcting a report never uses up another.
+  // The daily limit counts new reports: the tester's reports first sent in the last 24 hours, leaving out the one
+  // this send would replace (same build, PC and RT mode). Correcting a report or updating it to a newer version
+  // never uses one up, then or later, since a resend keeps the report's first_at.
+  await ensureFirstAt(env);
   const [maxReports, reportWindow] = LIMITS.report;
-  const recent = await env.LAB_DB.prepare('SELECT COUNT(*) AS n FROM reports WHERE user_id = ? AND at > ? AND NOT (build_id = ? AND rig_id = ? AND rt = ?)')
+  const recent = await env.LAB_DB.prepare('SELECT COUNT(*) AS n FROM reports WHERE user_id = ? AND COALESCE(first_at, at) > ? AND NOT (build_id = ? AND rig_id = ? AND rt = ?)')
     .bind(user.id, Date.now() - reportWindow, build.id, rig.id, report.rt).first();
-  if ((recent?.n || 0) >= maxReports) return fail(429, `That's ${maxReports} reports in the last 24 hours. Come back tomorrow; you can still correct one you've sent.`);
+  if ((recent?.n || 0) >= maxReports) return fail(429, `That's ${maxReports} new reports in the last 24 hours. Come back tomorrow; you can still update or correct one you've sent.`);
   // Evidence: a frame-time log checked above and/or a screenshot in #evidence the API checks itself.
   let evidence = report.log ? 2 : 0, shot = null;
   const warnings = check.issues.filter((i) => !i.hard).map((i) => i.t);
@@ -465,9 +519,10 @@ async function submitReport(req, env, user, ctx) {
   }
   const points = reportPoints({ evidence, base });
   const stmts = [
-    env.LAB_DB.prepare(`INSERT INTO reports (user_id, build_id, rig_id, rt, version, at, data, evidence, points) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(user_id, build_id, rig_id, rt) DO UPDATE SET version = excluded.version, at = excluded.at, data = excluded.data, evidence = excluded.evidence, points = excluded.points, bonus = 0, flagged = 0`)
-      .bind(user.id, build.id, rig.id, report.rt, report.version, report.at, JSON.stringify(report), evidence, points),
+    // first_at is set once; a resend keeps it (an older row without one gets its previous `at`).
+    env.LAB_DB.prepare(`INSERT INTO reports (user_id, build_id, rig_id, rt, version, at, first_at, data, evidence, points) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(user_id, build_id, rig_id, rt) DO UPDATE SET first_at = COALESCE(reports.first_at, reports.at), version = excluded.version, at = excluded.at, data = excluded.data, evidence = excluded.evidence, points = excluded.points, bonus = 0, flagged = 0`)
+      .bind(user.id, build.id, rig.id, report.rt, report.version, report.at, report.at, JSON.stringify(report), evidence, points),
     // A replaced report gives back its old points first, so resubmitting doesn't farm points (a flagged one's are
     // already off the total until the next scoring run gives them back). The new one starts unflagged.
     env.LAB_DB.prepare('UPDATE users SET points = points - ? + ?, updated_at = ? WHERE id = ?').bind(old && !old.flagged ? old.points + old.bonus : 0, points, Date.now(), user.id),
@@ -569,16 +624,16 @@ async function unendorse(req, env, user) {
   return json({ ok: true });
 }
 
-// ---------- flags: Trusted Testers holding a bad build back for staff ----------
+// ---------- flags: Trusted Testers pointing staff at a bad build ----------
 // Added 2026-11-30 after a tester asked for a way to "dislike" builds. Flags never cancel endorsements
-// (a group of fans could then keep a rival build shut for good). They carry a reason, go to staff in
-// #mod-log, and FLAGS_TO_HOLD points put a build on hold until staff !open or !reject it. Builds already
-// on PortWatch were checked by hand, so flags on them only reach staff.
+// (a group of fans could then keep a rival build shut for good). They carry a reason and go to staff in
+// #mod-log. A flag never changes a build's status: until 2026-12-08 two flag points put a build on hold, and
+// testers used that to take down ten builds at once. Only staff hold builds (!hold). Nominations only, like
+// the button on the page.
 const FLAG_REASONS = {
   fake: 'Fake or a joke', copy: 'A copy of another build', lure: 'Malware or a download lure',
   'not-gta': 'Not a GTA VI build', dead: 'Abandoned or broken repository',
 };
-const FLAGS_TO_HOLD = 2; // Trusted Testers count 1, Veterans and Lab Leads 2, as with endorsements
 const STAFF_CHANNEL = (env) => env.LAB_STAFF_CHANNEL || '1576685598259810306'; // #mod-log
 
 // Levels granted by staff: user_id → the lowest level they keep, whatever their stats say. Made on first
@@ -628,20 +683,274 @@ async function flagBuild(req, env, user, ctx) {
   const reason = String(b.reason || '');
   if (!Object.hasOwn(FLAG_REASONS, reason)) return fail(400, 'Pick why you\'re flagging it.');
   const note = String(b.note || '').trim().slice(0, 300);
-  const build = await env.LAB_DB.prepare("SELECT * FROM builds WHERE id = ? AND status IN ('nominated', 'testing')").bind(String(b.build || '')).first();
-  if (!build) return fail(400, 'That build isn\'t open or waiting.');
+  const build = await env.LAB_DB.prepare("SELECT * FROM builds WHERE id = ? AND status = 'nominated'").bind(String(b.build || '')).first();
+  if (!build) return fail(400, 'Only nominations can be flagged.');
   if (build.nominated_by === user.id) return fail(400, 'That\'s your own nomination.');
   if (await limited(env, 'flag', user.id)) return fail(429, 'That\'s enough flags for today.');
   await ensureFlags(env);
   await env.LAB_DB.prepare('INSERT OR REPLACE INTO flags (build_id, user_id, reason, note, at) VALUES (?, ?, ?, ?, ?)').bind(build.id, user.id, reason, note || null, Date.now()).run();
   const sum = await env.LAB_DB.prepare('SELECT COALESCE(SUM(CASE WHEN u.level >= 3 THEN 2 ELSE 1 END), 0) AS pts FROM flags f JOIN users u ON u.id = f.user_id WHERE f.build_id = ? AND u.untrusted = 0').bind(build.id).first();
   const pts = sum?.pts || 0;
-  const held = pts >= FLAGS_TO_HOLD && !build.effort_id;
-  if (held) await env.LAB_DB.prepare("UPDATE builds SET status = 'held' WHERE id = ?").bind(build.id).run();
-  const text = `🚩 **${user.name}** flagged **${build.name}** (${String(build.repo || "").split("/").length === 3 ? build.repo : `github.com/${build.repo}`}): ${FLAG_REASONS[reason]}.${note ? ` "${note}"` : ''} ${pts} flag point${pts === 1 ? '' : 's'}.`
-    + (held ? ` It's now **on hold**: \`!open ${build.id}\` or \`!reject ${build.id}\`.` : build.effort_id ? ' It\'s on PortWatch, so it stays open.' : '');
+  const text = `🚩 **${user.name}** (id ${user.id}) flagged **${build.name}** (${String(build.repo || "").split("/").length === 3 ? build.repo : `github.com/${build.repo}`}): ${FLAG_REASONS[reason]}.${note ? ` "${note}"` : ''} ${pts} flag point${pts === 1 ? '' : 's'}.`
+    + ` Nothing changed on the site: \`!hold ${build.id}\` or \`!reject ${build.id}\` if staff agree.`;
   ctx.waitUntil(fluxer(env, `/channels/${STAFF_CHANNEL(env)}/messages`, { method: 'POST', body: JSON.stringify({ content: text.slice(0, 1900), allowed_mentions: { parse: [] } }) }).catch(() => {}));
-  return json({ ok: true, points: pts, held });
+  return json({ ok: true, points: pts, held: false });
+}
+
+// ---------- mods catalogue (mods/ and the homepage's Mods shelf) ----------
+// Owner's ask, 2026-12-08: a catalogue of open source mods with the builds' nomination system. Trusted Testers
+// nominate a public GitHub repository in a category, ENDORSEMENTS_NEEDED points list it, and from then on any
+// Tester can like it and say whether it worked on a build that's open in the Lab. Kept apart from `builds`, so
+// scoring, exports, the stats and the bot's build commands never see a mod. Repo details (description, stars,
+// last commit, licence) come from scripts/update-mods.mjs, which writes data/mods.json every 2 hours; the API
+// only keeps what testers do. Tables are made on first use, once per isolate, like flags.
+let modsReady = null;
+function ensureMods(env) {
+  modsReady ||= env.LAB_DB.batch([
+    env.LAB_DB.prepare(`CREATE TABLE IF NOT EXISTS mods (id TEXT PRIMARY KEY, name TEXT NOT NULL, repo TEXT NOT NULL,
+      category TEXT NOT NULL, licence TEXT, status TEXT NOT NULL DEFAULT 'nominated', nominated_by TEXT, reason TEXT,
+      created_at INTEGER NOT NULL, listed_at INTEGER)`),
+    env.LAB_DB.prepare('CREATE UNIQUE INDEX IF NOT EXISTS mods_repo ON mods (lower(repo))'),
+    env.LAB_DB.prepare('CREATE TABLE IF NOT EXISTS mod_endorsements (mod_id TEXT NOT NULL, user_id TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (mod_id, user_id))'),
+    env.LAB_DB.prepare('CREATE TABLE IF NOT EXISTS mod_likes (mod_id TEXT NOT NULL, user_id TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (mod_id, user_id))'),
+    // One answer per tester, mod and build; a tester can change it. works: 1 worked, 0 didn't.
+    env.LAB_DB.prepare(`CREATE TABLE IF NOT EXISTS mod_works (mod_id TEXT NOT NULL, user_id TEXT NOT NULL, build_id TEXT NOT NULL,
+      works INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (mod_id, user_id, build_id))`),
+    env.LAB_DB.prepare(`CREATE TABLE IF NOT EXISTS mod_flags (mod_id TEXT NOT NULL, user_id TEXT NOT NULL, reason TEXT NOT NULL,
+      note TEXT, at INTEGER NOT NULL, PRIMARY KEY (mod_id, user_id))`),
+    // Builds a mod's developer says it works on (its README), set by staff. Each counts as one "worked" answer
+    // (owner, 2026-12-08), so on its own it shows as an early outline until testers answer too.
+    env.LAB_DB.prepare('CREATE TABLE IF NOT EXISTS mod_claims (mod_id TEXT NOT NULL, build_id TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (mod_id, build_id))'),
+    // Extra categories beside a mod's main one, set by staff (a menu with co-op is in Multiplayer too).
+    env.LAB_DB.prepare('CREATE TABLE IF NOT EXISTS mod_also (mod_id TEXT NOT NULL, category TEXT NOT NULL, PRIMARY KEY (mod_id, category))'),
+    // Points paid for "did it work?" answers, one row per tester, mod and build, kept when the answer is taken back
+    // so answering again never pays twice.
+    env.LAB_DB.prepare(`CREATE TABLE IF NOT EXISTS mod_points (mod_id TEXT NOT NULL, user_id TEXT NOT NULL, build_id TEXT NOT NULL,
+      points INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (mod_id, user_id, build_id))`),
+    // A mod's own developers, linked by staff (!moddev) after a Mod Dev claim, with their Fluxer name and avatar as
+    // of the last link or comment, and one comment each that shows on the mod's open card (owner's ask, 2026-12-08).
+    env.LAB_DB.prepare(`CREATE TABLE IF NOT EXISTS mod_devs (mod_id TEXT NOT NULL, user_id TEXT NOT NULL, name TEXT, avatar TEXT,
+      color INTEGER, comment TEXT, comment_at INTEGER, at INTEGER NOT NULL, PRIMARY KEY (mod_id, user_id))`),
+  ]).catch((e) => { modsReady = null; throw e; });
+  return modsReady;
+}
+const MOD_ENDORSE_POINTS = `SELECT COALESCE(SUM(CASE WHEN u.level >= 3 THEN 2 ELSE 1 END), 0) AS pts FROM mod_endorsements e
+  JOIN users u ON u.id = e.user_id WHERE e.mod_id = ? AND u.untrusted = 0`;
+
+// Public: listed mods and nominations, with likes, endorsement points and per-build "worked" answers. Only
+// answers on builds open for testing count, and untrusted testers count for nothing. Cached for a minute.
+async function modsList(req, env) {
+  await ensureMods(env);
+  const [mods, works, testers, claims, also, devs] = await env.LAB_DB.batch([
+    env.LAB_DB.prepare(`SELECT m.id, m.name, m.repo, m.category, m.licence, m.status, m.created_at, m.listed_at,
+        (SELECT COUNT(*) FROM mod_likes l JOIN users u ON u.id = l.user_id WHERE l.mod_id = m.id AND u.untrusted = 0) AS likes,
+        (SELECT COALESCE(SUM(CASE WHEN u.level >= 3 THEN 2 ELSE 1 END), 0) FROM mod_endorsements e JOIN users u ON u.id = e.user_id WHERE e.mod_id = m.id AND u.untrusted = 0) AS endorse_points
+      FROM mods m WHERE m.status IN ('nominated', 'listed') ORDER BY m.status = 'listed' DESC, m.created_at DESC LIMIT 500`),
+    env.LAB_DB.prepare(`SELECT w.mod_id, w.build_id, b.name AS build_name, SUM(w.works) AS yes, COUNT(*) AS n
+      FROM mod_works w JOIN users u ON u.id = w.user_id JOIN builds b ON b.id = w.build_id
+      WHERE u.untrusted = 0 AND b.status = 'testing' GROUP BY w.mod_id, w.build_id`),
+    // Testers who said whether a listed mod worked on a port open in the Lab, each counted once (the page's "testers").
+    env.LAB_DB.prepare(`SELECT COUNT(DISTINCT w.user_id) AS n FROM mod_works w JOIN users u ON u.id = w.user_id
+      JOIN builds b ON b.id = w.build_id JOIN mods m ON m.id = w.mod_id
+      WHERE u.untrusted = 0 AND b.status = 'testing' AND m.status = 'listed'`),
+    env.LAB_DB.prepare(`SELECT c.mod_id, c.build_id, b.name AS build_name FROM mod_claims c JOIN builds b ON b.id = c.build_id
+      WHERE b.status = 'testing'`),
+    env.LAB_DB.prepare('SELECT mod_id, category FROM mod_also'),
+    env.LAB_DB.prepare('SELECT mod_id, name, avatar, color, comment, comment_at FROM mod_devs ORDER BY at'),
+  ]);
+  const devsBy = {};
+  for (const d of devs.results || []) (devsBy[d.mod_id] ||= []).push({ name: d.name || 'Developer', avatar: d.avatar || null, color: d.color ?? null, comment: d.comment || null, commentAt: d.comment_at || null });
+  const alsoBy = {};
+  for (const a of also.results || []) (alsoBy[a.mod_id] ||= []).push(a.category);
+  const byMod = {};
+  for (const w of works.results || []) (byMod[w.mod_id] ||= []).push({ build: w.build_id, name: w.build_name, yes: w.yes, n: w.n });
+  for (const c of claims.results || []) {
+    const list = (byMod[c.mod_id] ||= []);
+    const w = list.find((x) => x.build === c.build_id);
+    if (w) { w.yes += 1; w.n += 1; w.dev = true; } else list.push({ build: c.build_id, name: c.build_name, yes: 1, n: 1, dev: true });
+  }
+  return json({
+    mods: (mods.results || []).map((m) => ({
+      id: m.id, name: m.name, repo: m.repo, category: m.category, also: (alsoBy[m.id] || []).filter((k) => k !== m.category), licence: m.licence, status: m.status,
+      createdAt: m.created_at, listedAt: m.listed_at, likes: m.likes, endorsePoints: m.endorse_points, works: byMod[m.id] || [], devs: devsBy[m.id] || [],
+    })),
+    endorsementsNeeded: ENDORSEMENTS_NEEDED,
+    testers: testers.results?.[0]?.n || 0,
+  }, 200, { 'Cache-Control': 'public, max-age=60' });
+}
+
+async function modNominate(req, env, user, ctx) {
+  if (user.level < 2 || user.untrusted) return fail(403, 'Nominating a mod needs the Trusted Tester level: test 3 builds and earn 50 points first.');
+  const b = await req.json().catch(() => ({}));
+  const repo = String(b.repo || '').trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$|\/$/g, '');
+  if (!/^[A-Za-z0-9_.-]{1,39}\/[A-Za-z0-9_.-]{1,100}$/.test(repo)) return fail(400, 'Give the mod\'s public GitHub repository, like owner/name. No download links.');
+  const category = String(b.category || '');
+  if (!MOD_CATEGORY_KEYS.includes(category)) return fail(400, 'Pick the mod\'s category.');
+  const reason = String(b.reason || '').trim().slice(0, 500);
+  if (reason.length < 20) return fail(400, 'Say in a sentence or two what it does and why it belongs here.');
+  await ensureMods(env);
+  const dupe = await env.LAB_DB.prepare('SELECT id, status FROM mods WHERE lower(repo) = lower(?)').bind(repo).first();
+  if (dupe) return fail(400, `Already ${dupe.status === 'rejected' ? 'turned down' : 'on the list'} as "${dupe.id}".`);
+  // Repositories PortWatch has ruled out by hand (copies, download lures, sites serving the leaked files).
+  let tracker = null;
+  try { tracker = await env.ASSETS.fetch(new Request(new URL('/data/tracker.json', req.url))).then((r) => r.json()); } catch { /* staff check it anyway */ }
+  const lower = repo.toLowerCase();
+  if (tracker && ((tracker.ignored || []).some((i) => String(i.repo).toLowerCase() === lower && !(i.auto && /^off-topic/i.test(String(i.reason || ''))))
+    || (tracker.flagged || []).some((g) => (g.members || []).some((m) => String(m).toLowerCase() === lower)))) {
+    return fail(400, 'PortWatch has already ruled this repository out (a copy, spam or a download lure).');
+  }
+  const gh = await githubRepo(env, repo);
+  if (gh?.down) return fail(503, 'GitHub isn\'t answering right now. Try again in a few minutes.');
+  if (!gh || gh.private) return fail(400, 'There\'s no public GitHub repository at that address.');
+  if (gh.archived) return fail(400, 'That repository is archived.');
+  if (gh.size != null && gh.size < 20) return fail(400, 'That repository has almost no code.');
+  // Any public repository, licensed or not (owner, 2026-12-08): the card shows its licence, or "No licence".
+  const spdx = gh.license === undefined ? null : gh.license?.spdx_id || '';
+  const today = await env.LAB_DB.prepare('SELECT COUNT(*) AS n FROM mods WHERE nominated_by = ? AND created_at > ?').bind(user.id, Date.now() - LIMITS.modNominate[1]).first();
+  if ((today?.n || 0) >= LIMITS.modNominate[0]) return fail(429, `That's ${LIMITS.modNominate[0]} mod nominations today.`);
+  // The shown name is the repository's own name, never free text (see nominate()).
+  const name = String(gh.full_name || repo).split('/')[1].slice(0, 40);
+  let id = slug(name) || slug(repo);
+  if (await env.LAB_DB.prepare('SELECT 1 FROM mods WHERE id = ?').bind(id).first()) id = slug(repo.replace('/', '-'));
+  await env.LAB_DB.prepare('INSERT INTO mods (id, name, repo, category, licence, status, nominated_by, reason, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+    .bind(id, name, gh.full_name || repo, category, spdx || null, 'nominated', user.id, reason, Date.now()).run();
+  ctx.waitUntil(webhook(env.LAB_WEBHOOK_NOMINATIONS, `🧩 New mod nomination: **${name}** (${modCategory(category).label}, github.com/${gh.full_name || repo}) by ${user.name}.\nTrusted Testers can endorse it at <https://portwatch-vi.xyz/mods/#waiting>. It's listed at ${ENDORSEMENTS_NEEDED} endorsement points.`));
+  return json({ ok: true, id, status: 'nominated' });
+}
+
+async function modEndorse(req, env, user, ctx, take) {
+  if (user.level < 2 || user.untrusted) return fail(403, 'Endorsing needs the Trusted Tester level.');
+  const b = await req.json().catch(() => ({}));
+  await ensureMods(env);
+  const mod = await env.LAB_DB.prepare("SELECT * FROM mods WHERE id = ? AND status = 'nominated'").bind(String(b.mod || '')).first();
+  if (!mod) return fail(400, 'That mod isn\'t waiting for endorsements.');
+  if (take) {
+    const r = await env.LAB_DB.prepare('DELETE FROM mod_endorsements WHERE mod_id = ? AND user_id = ?').bind(mod.id, user.id).run();
+    if (!r.meta?.changes) return fail(400, 'You haven\'t endorsed it.');
+    return json({ ok: true });
+  }
+  if (mod.nominated_by === user.id) return fail(400, 'You can\'t endorse your own nomination.');
+  if (await limited(env, 'endorse', user.id)) return fail(429, 'Too many endorsements today.');
+  await env.LAB_DB.prepare('INSERT OR IGNORE INTO mod_endorsements (mod_id, user_id, at) VALUES (?, ?, ?)').bind(mod.id, user.id, Date.now()).run();
+  const pts = (await env.LAB_DB.prepare(MOD_ENDORSE_POINTS).bind(mod.id).first())?.pts || 0;
+  let status = 'nominated';
+  if (pts >= ENDORSEMENTS_NEEDED) {
+    status = 'listed';
+    await env.LAB_DB.prepare("UPDATE mods SET status = 'listed', listed_at = ? WHERE id = ?").bind(Date.now(), mod.id).run();
+    ctx.waitUntil(webhook(env.LAB_WEBHOOK_NOMINATIONS, `🧩 **${mod.name}** is now in the mods catalogue: <https://portwatch-vi.xyz/mods/#${mod.id}>`));
+  }
+  return json({ ok: true, points: pts, needed: ENDORSEMENTS_NEEDED, status });
+}
+
+// Likes: any Tester (a saved PC), on listed mods. { mod, like: true | false }.
+async function modLike(req, env, user) {
+  if (user.level < 1) return fail(403, 'Save your PC in the Lab first: likes come from testers.');
+  const b = await req.json().catch(() => ({}));
+  await ensureMods(env);
+  const mod = await env.LAB_DB.prepare("SELECT id FROM mods WHERE id = ? AND status = 'listed'").bind(String(b.mod || '')).first();
+  if (!mod) return fail(400, 'That mod isn\'t in the catalogue.');
+  if (await limited(env, 'modLike', user.id)) return fail(429, 'That\'s a lot of likes for one day. Try again tomorrow.');
+  if (b.like === false) await env.LAB_DB.prepare('DELETE FROM mod_likes WHERE mod_id = ? AND user_id = ?').bind(mod.id, user.id).run();
+  else await env.LAB_DB.prepare('INSERT OR IGNORE INTO mod_likes (mod_id, user_id, at) VALUES (?, ?, ?)').bind(mod.id, user.id, Date.now()).run();
+  const n = await env.LAB_DB.prepare('SELECT COUNT(*) AS n FROM mod_likes l JOIN users u ON u.id = l.user_id WHERE l.mod_id = ? AND u.untrusted = 0').bind(mod.id).first();
+  return json({ ok: true, liked: b.like !== false, likes: n?.n || 0 });
+}
+
+// "Did it work on this port?": any Tester, a listed mod and a build open for testing. { mod, build, works: true |
+// false | null } (null takes the answer back).
+async function modWorks(req, env, user) {
+  if (user.level < 1) return fail(403, 'Save your PC in the Lab first: these answers come from testers.');
+  const b = await req.json().catch(() => ({}));
+  await ensureMods(env);
+  const mod = await env.LAB_DB.prepare("SELECT id FROM mods WHERE id = ? AND status = 'listed'").bind(String(b.mod || '')).first();
+  if (!mod) return fail(400, 'That mod isn\'t in the catalogue.');
+  const build = await env.LAB_DB.prepare("SELECT id, name FROM builds WHERE id = ? AND status = 'testing'").bind(String(b.build || '')).first();
+  if (!build) return fail(400, 'Pick a build that\'s open for testing in the Lab.');
+  if (await limited(env, 'modWorks', user.id)) return fail(429, 'That\'s enough answers for today. Try again tomorrow.');
+  if (b.works === null) await env.LAB_DB.prepare('DELETE FROM mod_works WHERE mod_id = ? AND user_id = ? AND build_id = ?').bind(mod.id, user.id, build.id).run();
+  else {
+    await env.LAB_DB.prepare(`INSERT INTO mod_works (mod_id, user_id, build_id, works, at) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(mod_id, user_id, build_id) DO UPDATE SET works = excluded.works, at = excluded.at`).bind(mod.id, user.id, build.id, b.works ? 1 : 0, Date.now()).run();
+  }
+  // Small points for a first answer on a build the tester has reported (MOD_ANSWER_POINTS, MOD_ANSWERS_PAID a day).
+  let points = 0, why = null;
+  if (b.works !== null && !user.untrusted) {
+    const [paid, ran, today] = await env.LAB_DB.batch([
+      env.LAB_DB.prepare('SELECT 1 FROM mod_points WHERE mod_id = ? AND user_id = ? AND build_id = ?').bind(mod.id, user.id, build.id),
+      env.LAB_DB.prepare('SELECT 1 FROM reports WHERE user_id = ? AND build_id = ? LIMIT 1').bind(user.id, build.id),
+      env.LAB_DB.prepare('SELECT COUNT(*) AS n FROM mod_points WHERE user_id = ? AND at > ?').bind(user.id, Date.now() - DAY),
+    ]);
+    if (paid.results?.length) why = 'paid';
+    else if (!ran.results?.length) why = 'no-report';
+    else if ((today.results?.[0]?.n || 0) >= MOD_ANSWERS_PAID) why = 'daily';
+    else {
+      const r = await env.LAB_DB.prepare('INSERT OR IGNORE INTO mod_points (mod_id, user_id, build_id, points, at) VALUES (?, ?, ?, ?, ?)')
+        .bind(mod.id, user.id, build.id, MOD_ANSWER_POINTS, Date.now()).run();
+      if (r.meta?.changes) {
+        points = MOD_ANSWER_POINTS;
+        await env.LAB_DB.prepare('UPDATE users SET points = points + ?, updated_at = ? WHERE id = ?').bind(points, Date.now(), user.id).run();
+        await relevel(env, user.id);
+      }
+    }
+  }
+  const sum = await env.LAB_DB.prepare(`SELECT COALESCE(SUM(w.works), 0) AS yes, COUNT(*) AS n FROM mod_works w JOIN users u ON u.id = w.user_id
+    WHERE w.mod_id = ? AND w.build_id = ? AND u.untrusted = 0`).bind(mod.id, build.id).first();
+  return json({ ok: true, build: build.id, name: build.name, yes: sum?.yes || 0, n: sum?.n || 0, points, noPoints: why });
+}
+
+// Flags on mods only reach staff in #mod-log, like flags on builds since 2026-12-08: nothing changes on the site.
+async function modFlag(req, env, user, ctx) {
+  if (user.level < 2 || user.untrusted) return fail(403, 'Flagging needs the Trusted Tester level.');
+  const b = await req.json().catch(() => ({}));
+  const reason = String(b.reason || '');
+  if (!Object.hasOwn(MOD_FLAG_REASONS, reason)) return fail(400, 'Pick why you\'re flagging it.');
+  const note = String(b.note || '').trim().slice(0, 300);
+  await ensureMods(env);
+  const mod = await env.LAB_DB.prepare("SELECT * FROM mods WHERE id = ? AND status IN ('nominated', 'listed')").bind(String(b.mod || '')).first();
+  if (!mod) return fail(400, 'That mod isn\'t listed or waiting.');
+  if (mod.nominated_by === user.id) return fail(400, 'That\'s your own nomination.');
+  if (await limited(env, 'flag', user.id)) return fail(429, 'That\'s enough flags for today.');
+  await env.LAB_DB.prepare('INSERT OR REPLACE INTO mod_flags (mod_id, user_id, reason, note, at) VALUES (?, ?, ?, ?, ?)').bind(mod.id, user.id, reason, note || null, Date.now()).run();
+  const text = `🚩 **${user.name}** (id ${user.id}) flagged the mod **${mod.name}** (github.com/${mod.repo}): ${MOD_FLAG_REASONS[reason]}.${note ? ` "${note}"` : ''}`
+    + ` Nothing changed on the site: \`!mod ${mod.id} hold\` or \`!mod ${mod.id} reject\` if staff agree.`;
+  ctx.waitUntil(fluxer(env, `/channels/${STAFF_CHANNEL(env)}/messages`, { method: 'POST', body: JSON.stringify({ content: text.slice(0, 1900), allowed_mentions: { parse: [] } }) }).catch(() => {}));
+  return json({ ok: true });
+}
+
+// ---------- a mod developer's own comment (mods/, the open card) ----------
+// Owner's ask, 2026-12-08: a mod's developer can write a comment (what it does, what changed, what's next) that
+// shows with their Fluxer name and avatar when someone opens the mod's card. Only developers staff linked to the
+// mod (!moddev, after a Mod Dev claim) can write one. Plain text only: no links and no files, so the catalogue
+// never points at a download (owner: make it clear to every mod dev that links and files aren't allowed).
+const MOD_COMMENT_MAX = 600;
+// Anything that reads as a web address: a scheme, www., a word.tld, or a markdown link (a file name like ScriptHookVI.asi is fine).
+const LINKISH = /(?:[a-z][a-z0-9+.-]*:\/\/|\bwww\.|\b[a-z0-9-]{2,}(?:\.[a-z0-9-]{2,})*\.(?:com|net|org|io|gg|xyz|app|dev|me|co|cc|to|st|ru|su|link|ly|zip|site|online|shop|store|info|biz|tk|top|lol|pw|fun|cloud|host|download|file|files|mega|nz|uk|de|fr|cn|tv|be|fm|sh|so|ai)\b|\[[^\]]*\]\([^)]*\))/i;
+// The developer's Fluxer name and avatar, read again whenever they're linked or comment (best effort).
+async function fluxerProfile(env, uid) {
+  const r = await fluxer(env, `/users/${uid}`).catch(() => null);
+  if (!r?.ok || !r.body) return null;
+  const hash = r.body.avatar && /^[a-z0-9_]{1,64}$/i.test(r.body.avatar) ? r.body.avatar : null;
+  return {
+    name: String(r.body.global_name || r.body.username || '').slice(0, 40) || null,
+    avatar: hash ? `https://fluxerusercontent.com/avatars/${uid}/${hash}.webp?size=96` : null,
+    color: Number.isInteger(r.body.avatar_color) ? r.body.avatar_color : null,
+  };
+}
+async function modComment(req, env, user) {
+  await ensureMods(env);
+  const b = await req.json().catch(() => ({}));
+  const dev = await env.LAB_DB.prepare('SELECT d.mod_id FROM mod_devs d JOIN mods m ON m.id = d.mod_id WHERE d.mod_id = ? AND d.user_id = ?').bind(String(b.mod || ''), user.id).first();
+  if (!dev) return fail(403, 'Only the mod\'s own developers can write here. Claim the Mod Dev role on Fluxer (!claim mod-dev) and staff link you to your mod.');
+  const text = String(b.text ?? '').replace(/\r\n?/g, '\n').replace(/[\u0000-\u0009\u000b-\u001f\u007f​-‏‪-‮⁠-⁤﻿]/g, '').replace(/\n{3,}/g, '\n\n').trim();
+  if (text.length > MOD_COMMENT_MAX) return fail(400, `Keep it under ${MOD_COMMENT_MAX} characters.`);
+  if (LINKISH.test(text)) return fail(400, 'No links or files here, not even to your own repo: the Source button already links to it. Take the link out and send again.');
+  if (await limited(env, 'modComment', user.id)) return fail(429, 'That\'s a lot of edits for one day. Try again tomorrow.');
+  const p = await fluxerProfile(env, user.id);
+  const now = Date.now();
+  await env.LAB_DB.prepare(`UPDATE mod_devs SET comment = ?, comment_at = ?, name = COALESCE(?, name, ?),
+      avatar = CASE WHEN ? = 1 THEN ? ELSE avatar END, color = CASE WHEN ? = 1 THEN ? ELSE color END WHERE mod_id = ? AND user_id = ?`)
+    .bind(text || null, text ? now : null, p?.name || null, user.name, p ? 1 : 0, p?.avatar || null, p ? 1 : 0, p?.color ?? null, dev.mod_id, user.id).run();
+  return json({ ok: true, comment: text || null, commentAt: text ? now : null });
 }
 
 // Top testers by points, for the bot's leaderboard in #results (owner's ask, 2026-11-30). Admin only, so the
@@ -969,6 +1278,8 @@ async function adminExport(req, env) {
 const PROXY_OK = [
   ['GET', /^\/gateway\/bot$/], ['GET', /^\/channels\/\d+\/messages\/\d+$/], ['POST', /^\/channels\/\d+\/messages$/],
   ['DELETE', /^\/channels\/\d+\/messages\/\d+$/], ['PUT', /^\/channels\/\d+\/messages\/\d+\/reactions\/[^/]+\/@me$/],
+  // Automod: wiping a spam bot's messages a channel at a time.
+  ['POST', /^\/channels\/\d+\/messages\/bulk-delete$/],
   ['POST', /^\/users\/@me\/channels$/], ['GET', /^\/guilds\/\d+\/members\/\d+$/], ['PATCH', /^\/guilds\/\d+\/members\/\d+$/],
   // The leaderboard in #results: find the channel and the bot's own last board, then edit or repost it. Roles: to find the helpers'.
   ['GET', /^\/users\/@me$/], ['GET', /^\/guilds\/\d+\/channels$/], ['GET', /^\/guilds\/\d+\/roles$/], ['GET', /^\/channels\/\d+\/messages\?limit=\d+$/], ['PATCH', /^\/channels\/\d+\/messages\/\d+$/],
@@ -1008,33 +1319,39 @@ async function adminEvidence(env) {
 // points back: the row's own, or, for a zeroed one, the plain-report points of that time (POINTS.report) plus
 // its evidence bonus. Inside the subquery the bare column names are the report's (SQLite looks inward first).
 const RESTORE = 'CASE WHEN points > 0 THEN points ELSE ? + CASE WHEN evidence >= 2 THEN ? WHEN evidence >= 1 THEN ? ELSE 0 END END';
+// Returns how many reports it lifted and whose they were (their points changed, so they're relevelled).
 async function liftAllFlags(env) {
   const n = (await env.LAB_DB.prepare('SELECT COUNT(*) AS n FROM reports WHERE flagged = 1').first())?.n || 0;
-  if (!n) return 0;
+  if (!n) return { n: 0, users: [] };
+  const owners = (await env.LAB_DB.prepare('SELECT DISTINCT user_id FROM reports WHERE flagged = 1').all()).results || [];
   const binds = [POINTS.report, POINTS.log, POINTS.screenshot];
   await env.LAB_DB.batch([
     env.LAB_DB.prepare(`UPDATE users SET points = points + COALESCE((SELECT SUM((${RESTORE}) + bonus) FROM reports WHERE reports.user_id = users.id AND flagged = 1), 0), updated_at = ?
       WHERE id IN (SELECT user_id FROM reports WHERE flagged = 1)`).bind(...binds, Date.now()),
     env.LAB_DB.prepare(`UPDATE reports SET flagged = 0, points = ${RESTORE}, data = json_remove(data, '$.flagWhy') WHERE flagged = 1`).bind(...binds),
   ]);
-  return n;
+  return { n, users: owners.map((o) => o.user_id) };
 }
 
 // Takes one chunk of the aggregation run's results (at most 40 testers, to stay inside D1's per-request query limit):
-// reliability, then each tester's level. liftAll (the run's first call) lifts any flag still standing (liftAllFlags).
+// each tester's reliability. liftAll (the run's first call) lifts any flag still standing (liftAllFlags).
+// Until 2026-12-08 it also relevelled every tester in the chunk, one by one, which took the hourly levels job
+// past its 40-minute limit at ~4,000 testers. Levels don't use reliability (since 2026-12-01) and every route
+// that changes what they do use (reports, evidence, points, specs, grants, staff) relevels the tester itself,
+// so only testers whose flags were just lifted are relevelled here.
 // The accuracy bonus (+POINTS.accurate for a report close to everyone else's) is no longer paid since 2026-12-01,
 // even if a run from an older copy of the engine still sends `accurate`; bonuses already paid stay.
 async function adminApply(req, env) {
   const b = await req.json().catch(() => ({}));
   const entries = Object.entries(b.users || {}).slice(0, 40);
-  const lifted = b.liftAll ? await liftAllFlags(env) : 0;
+  const lifted = b.liftAll ? await liftAllFlags(env) : { n: 0, users: [] };
   const stmts = [];
   for (const [id, u] of entries) {
     stmts.push(env.LAB_DB.prepare('UPDATE users SET reliability = ?, updated_at = ? WHERE id = ?').bind(Math.max(0.05, Math.min(1.5, Number(u.reliability) || 1)), Date.now(), id));
   }
   for (let i = 0; i < stmts.length; i += 90) await env.LAB_DB.batch(stmts.slice(i, i + 90));
-  for (const [id] of entries) await relevel(env, id);
-  return json({ ok: true, users: entries.length, lifted });
+  for (const id of lifted.users) await relevel(env, id);
+  return json({ ok: true, users: entries.length, lifted: lifted.n });
 }
 
 // The owner's switches: open, hold, reject or retire a build, add one by hand, mark a tester untrusted
@@ -1057,6 +1374,95 @@ async function adminAction(req, env) {
     const by = await env.LAB_DB.prepare('SELECT b.nominated_by AS id, u.name FROM builds b LEFT JOIN users u ON u.id = b.nominated_by WHERE b.id = ?').bind(b.id).first();
     return json({ ok: true, nominatedBy: by?.id ? { id: by.id, name: by.name } : null });
   }
+  // A mod by hand (the bot's !mod and !modcat): { id, status?: listed | nominated | held | rejected, category?, name? }.
+  // A mod put on the shelves by staff, skipping nomination and endorsements: { repo, category, status? }.
+  // Still public GitHub repositories with an open-source licence only.
+  if (b.action === 'mod-add') {
+    await ensureMods(env);
+    const repo = String(b.repo || '').trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$|\/$/g, '');
+    if (!/^[A-Za-z0-9_.-]{1,39}\/[A-Za-z0-9_.-]{1,100}$/.test(repo)) return fail(400, 'repo must be owner/name');
+    const category = String(b.category || '');
+    if (!MOD_CATEGORY_KEYS.includes(category)) return fail(400, `category must be one of ${MOD_CATEGORY_KEYS.join(', ')}`);
+    const status = String(b.status || 'listed');
+    if (!['listed', 'nominated'].includes(status)) return fail(400, 'status must be listed or nominated');
+    const dupe = await env.LAB_DB.prepare('SELECT id, status FROM mods WHERE lower(repo) = lower(?)').bind(repo).first();
+    if (dupe) return fail(400, `Already there as "${dupe.id}" (${dupe.status}): use the mod action.`);
+    const gh = await githubRepo(env, repo);
+    if (gh?.down) return fail(503, 'GitHub isn\'t answering right now.');
+    if (!gh || gh.private) return fail(400, 'There\'s no public GitHub repository at that address.');
+    const spdx = gh.license === undefined ? null : gh.license?.spdx_id || '';
+    const name = String(gh.full_name || repo).split('/')[1].slice(0, 40);
+    let id = slug(name) || slug(repo);
+    if (await env.LAB_DB.prepare('SELECT 1 FROM mods WHERE id = ?').bind(id).first()) id = slug(repo.replace('/', '-'));
+    await env.LAB_DB.prepare('INSERT INTO mods (id, name, repo, category, licence, status, nominated_by, reason, created_at, listed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .bind(id, name, gh.full_name || repo, category, spdx || null, status, null, 'Added by staff.', now, status === 'listed' ? now : null).run();
+    return json({ ok: true, id, status, category });
+  }
+  // The builds a mod's developer says it works on: { id, builds: ['cnf', …] } replaces the list ([] clears it).
+  if (b.action === 'mod-claims') {
+    await ensureMods(env);
+    const mod = await env.LAB_DB.prepare('SELECT id FROM mods WHERE id = ?').bind(String(b.id || '')).first();
+    if (!mod) return fail(404, 'No mod with that id.');
+    const want = [...new Set((Array.isArray(b.builds) ? b.builds : []).map(String))];
+    const known = want.length ? (await env.LAB_DB.prepare(`SELECT id FROM builds WHERE id IN (${want.map(() => '?').join(',')})`).bind(...want).all()).results.map((r) => r.id) : [];
+    const unknown = want.filter((x) => !known.includes(x));
+    if (unknown.length) return fail(400, `No Lab build with the id ${unknown.join(', ')}.`);
+    await env.LAB_DB.batch([
+      env.LAB_DB.prepare('DELETE FROM mod_claims WHERE mod_id = ?').bind(mod.id),
+      ...known.map((id) => env.LAB_DB.prepare('INSERT INTO mod_claims (mod_id, build_id, at) VALUES (?, ?, ?)').bind(mod.id, id, now)),
+    ]);
+    return json({ ok: true, id: mod.id, builds: known });
+  }
+  // A mod's developer: { id, user, remove?: true, clear?: true }. Links them (their comment box appears on the
+  // mod's open card); remove unlinks them and drops their comment; clear only empties the comment.
+  if (b.action === 'mod-dev') {
+    await ensureMods(env);
+    const mod = await env.LAB_DB.prepare('SELECT id, name FROM mods WHERE id = ?').bind(String(b.id || '')).first();
+    if (!mod) return fail(404, 'No mod with that id.');
+    const uid = String(b.user || '').replace(/\D/g, '');
+    if (!/^\d{5,30}$/.test(uid)) return fail(400, 'user must be a Fluxer user id');
+    if (b.remove) {
+      const r = await env.LAB_DB.prepare('DELETE FROM mod_devs WHERE mod_id = ? AND user_id = ?').bind(mod.id, uid).run();
+      if (!r.meta?.changes) return fail(404, 'They aren\'t linked to that mod.');
+      return json({ ok: true, id: mod.id, removed: true });
+    }
+    if (b.clear) {
+      const r = await env.LAB_DB.prepare('UPDATE mod_devs SET comment = NULL, comment_at = NULL WHERE mod_id = ? AND user_id = ?').bind(mod.id, uid).run();
+      if (!r.meta?.changes) return fail(404, 'They aren\'t linked to that mod.');
+      return json({ ok: true, id: mod.id, cleared: true });
+    }
+    const p = await fluxerProfile(env, uid);
+    const known = await env.LAB_DB.prepare('SELECT name FROM users WHERE id = ?').bind(uid).first();
+    await env.LAB_DB.prepare(`INSERT INTO mod_devs (mod_id, user_id, name, avatar, color, at) VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(mod_id, user_id) DO UPDATE SET name = COALESCE(excluded.name, mod_devs.name), avatar = excluded.avatar, color = excluded.color`)
+      .bind(mod.id, uid, p?.name || known?.name || null, p?.avatar || null, p?.color ?? null, now).run();
+    return json({ ok: true, id: mod.id, name: mod.name, dev: p?.name || known?.name || uid, signedIn: Boolean(known) });
+  }
+  if (b.action === 'mod') {
+    await ensureMods(env);
+    const mod = await env.LAB_DB.prepare('SELECT * FROM mods WHERE id = ?').bind(String(b.id || '')).first();
+    if (!mod) return fail(404, 'No mod with that id.');
+    const status = b.status == null ? mod.status : String(b.status);
+    if (!['listed', 'nominated', 'held', 'rejected'].includes(status)) return fail(400, 'status must be listed, nominated, held or rejected');
+    const category = b.category == null ? mod.category : String(b.category);
+    if (!MOD_CATEGORY_KEYS.includes(category)) return fail(400, `category must be one of ${MOD_CATEGORY_KEYS.join(', ')}`);
+    const name = b.name ? String(b.name).trim().slice(0, 40) : mod.name;
+    await env.LAB_DB.prepare('UPDATE mods SET status = ?, category = ?, name = ?, listed_at = CASE WHEN ? = \'listed\' THEN COALESCE(listed_at, ?) ELSE listed_at END WHERE id = ?')
+      .bind(status, category, name, status, now, mod.id).run();
+    // also: extra categories, replacing the old ones ([] clears them). Left out keeps them.
+    let also;
+    if (Array.isArray(b.also)) {
+      also = [...new Set(b.also.map(String))].filter((k) => k !== category);
+      const bad = also.filter((k) => !MOD_CATEGORY_KEYS.includes(k));
+      if (bad.length) return fail(400, `also must be from ${MOD_CATEGORY_KEYS.join(', ')}`);
+      await env.LAB_DB.batch([
+        env.LAB_DB.prepare('DELETE FROM mod_also WHERE mod_id = ?').bind(mod.id),
+        ...also.map((k) => env.LAB_DB.prepare('INSERT INTO mod_also (mod_id, category) VALUES (?, ?)').bind(mod.id, k)),
+      ]);
+    }
+    const by = mod.nominated_by ? await env.LAB_DB.prepare('SELECT id, name FROM users WHERE id = ?').bind(mod.nominated_by).first() : null;
+    return json({ ok: true, id: mod.id, status, category, also, nominatedBy: by ? { id: by.id, name: by.name } : null });
+  }
   if (b.action === 'untrust' || b.action === 'trust') {
     await env.LAB_DB.prepare('UPDATE users SET untrusted = ?, updated_at = ? WHERE id = ?').bind(b.action === 'untrust' ? 1 : 0, now, String(b.user)).run();
     return json({ ok: true, level: (await relevel(env, String(b.user)))?.level });
@@ -1078,6 +1484,13 @@ async function adminAction(req, env) {
     if (lv > 0) await env.LAB_DB.prepare('INSERT OR REPLACE INTO grants (user_id, level, reason, at) VALUES (?, ?, ?, ?)').bind(u.id, lv, String(b.reason || '').slice(0, 200) || null, now).run();
     else await env.LAB_DB.prepare('DELETE FROM grants WHERE user_id = ?').bind(u.id).run();
     return json({ ok: true, granted: LEVELS[lv].name, level: (await relevel(env, u.id))?.level });
+  }
+  // Who flagged what: { action: flags, since } (ms; the last day if left out). Names aren't unique, so a ban needs
+  // the id (2026-12-08, after two testers flagged ten builds offline).
+  if (b.action === 'flags') {
+    await ensureFlags(env);
+    const rows = await env.LAB_DB.prepare('SELECT f.build_id AS build, f.user_id AS user, u.name, u.level, u.staff, u.untrusted, f.reason, f.note, f.at FROM flags f LEFT JOIN users u ON u.id = f.user_id WHERE f.at >= ? ORDER BY f.at DESC LIMIT 200').bind(Number(b.since) || now - DAY).all();
+    return json({ ok: true, flags: rows.results || [] });
   }
   // The Lab's ban list: { action: ban | unban, user, reason, by }. A ban also marks them untrusted, so their
   // existing reports stop counting and they keep at most the Tester role; unban leaves that (use !trust).
@@ -1132,9 +1545,10 @@ async function adminAction(req, env) {
     ]);
     return json({ ok: true, report: r.id, from: r.build_id, to: to.id });
   }
-  // The bot's warnings: { action: warn, user, reason, by } → { count } in the last WARN_DAYS days;
-  // warnings → the list; clearwarns → removes them all.
-  if (b.action === 'warn' || b.action === 'warnings' || b.action === 'clearwarns') {
+  // The bot's warnings: { action: warn, user, reason, by } → { count } in the last WARN_DAYS days and the new warning's
+  // id; warnings → the list; clearwarns → removes them all; unwarn { id, user } → removes that one (an automod case
+  // undone by staff or overturned on appeal).
+  if (b.action === 'warn' || b.action === 'warnings' || b.action === 'clearwarns' || b.action === 'unwarn') {
     const uid = String(b.user || '').replace(/\D/g, '');
     if (!uid) return fail(400, 'Say who: a user id or mention.');
     await ensureWarnings(env);
@@ -1143,11 +1557,17 @@ async function adminAction(req, env) {
       const r = await env.LAB_DB.prepare('DELETE FROM warnings WHERE user_id = ?').bind(uid).run();
       return json({ ok: true, removed: r.meta?.changes || 0 });
     }
+    let id = null;
+    if (b.action === 'unwarn') {
+      const r = await env.LAB_DB.prepare('DELETE FROM warnings WHERE id = ? AND user_id = ?').bind(Number(b.id) || 0, uid).run();
+      if (!r.meta?.changes) return fail(404, 'No such warning.');
+    }
     if (b.action === 'warn') {
-      await env.LAB_DB.prepare('INSERT INTO warnings (user_id, reason, by, at) VALUES (?, ?, ?, ?)').bind(uid, String(b.reason || 'No reason given').slice(0, 300), String(b.by || 'automod').slice(0, 40), now).run();
+      const r = await env.LAB_DB.prepare('INSERT INTO warnings (user_id, reason, by, at) VALUES (?, ?, ?, ?)').bind(uid, String(b.reason || 'No reason given').slice(0, 300), String(b.by || 'automod').slice(0, 40), now).run();
+      id = r.meta?.last_row_id ?? null;
     }
     const list = await env.LAB_DB.prepare('SELECT reason, by, at FROM warnings WHERE user_id = ? AND at >= ? ORDER BY at DESC LIMIT 50').bind(uid, since).all();
-    return json({ ok: true, count: (list.results || []).length, days: WARN_DAYS, warnings: list.results || [] });
+    return json({ ok: true, id, count: (list.results || []).length, days: WARN_DAYS, warnings: list.results || [] });
   }
   // Banned words: { action: bannedwords } → the list; { action: banword, word, warn, by } adds or updates one;
   // { action: unbanword, word } removes it. Every answer carries the whole list, so the bot can use it at once.
@@ -1272,7 +1692,8 @@ export async function onRequest(context) {
       return res;
     }
     if (path === 'me' && method === 'GET') return me(req, env);
-    if (path === 'builds' && method === 'GET') return builds(req, env);
+    if (path === 'builds' && method === 'GET') return await cachedList(req, env, context, 'builds', builds);
+    if (path === 'mods' && method === 'GET') return await cachedList(req, env, context, 'mods', modsList);
     if (path.startsWith('user/') && method === 'GET') return publicUser(env, path.slice(5).replace(/\D/g, ''));
     if (path.startsWith('stats/') && method === 'GET') return buildStats(req, env, context, path.slice(6));
     if (path === 'samples' && method === 'GET') return samples(req, env, context);
@@ -1292,7 +1713,7 @@ export async function onRequest(context) {
       if (path === 'admin/evidence' && method === 'GET') return adminEvidence(env);
       if (path === 'admin/leaderboard' && method === 'GET') return adminLeaderboard(req, env);
       if (path === 'admin/fluxer' && method === 'POST') return adminFluxer(req, env);
-      if (path === 'admin/action' && method === 'POST') return adminAction(req, env);
+      if (path === 'admin/action' && method === 'POST') return await dropLists(req, await adminAction(req, env));
       return fail(404, 'Not found');
     }
     if (method === 'POST') {
@@ -1303,11 +1724,18 @@ export async function onRequest(context) {
       if (banned !== null) return fail(403, `You're banned from the PortWatch Lab${banned ? ` (${banned})` : ''}, so you can't send anything.`);
       if (!(await stillMember(env, user.id))) return fail(403, `Only members of the PortWatch Lab server on Fluxer can send anything${env.LAB_INVITE_URL ? `. Join here: ${env.LAB_INVITE_URL}` : '.'}`);
       if (path === 'rig') return saveRig(req, env, user, context);
-      if (path === 'report') return submitReport(req, env, user, context);
-      if (path === 'nominate') return nominate(req, env, user, context);
-      if (path === 'endorse') return endorse(req, env, user, context);
-      if (path === 'unendorse') return unendorse(req, env, user);
+      if (path === 'report') return await dropLists(req, await submitReport(req, env, user, context));
+      if (path === 'nominate') return await dropLists(req, await nominate(req, env, user, context));
+      if (path === 'endorse') return await dropLists(req, await endorse(req, env, user, context));
+      if (path === 'unendorse') return await dropLists(req, await unendorse(req, env, user));
       if (path === 'flag') return flagBuild(req, env, user, context);
+      if (path === 'mod-nominate') return await dropLists(req, await modNominate(req, env, user, context));
+      if (path === 'mod-endorse') return await dropLists(req, await modEndorse(req, env, user, context, false));
+      if (path === 'mod-unendorse') return await dropLists(req, await modEndorse(req, env, user, context, true));
+      if (path === 'mod-like') return await dropLists(req, await modLike(req, env, user));
+      if (path === 'mod-works') return await dropLists(req, await modWorks(req, env, user));
+      if (path === 'mod-flag') return modFlag(req, env, user, context);
+      if (path === 'mod-comment') return await dropLists(req, await modComment(req, env, user));
     }
     return fail(404, 'Not found');
   } catch (err) {

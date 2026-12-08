@@ -4,6 +4,7 @@ import { GPUS, CPUS, parseDxDiag, parseFrameLog, parseBenchmarkSummary, LOG_RULE
 import { LADDER, LADDER_LABELS, PICTURE_STEPS, FEATURES, SETTINGS_RULE, UPSCALERS, LAB_TRACKS, RT_CHOICES, FIDELITY_FULL_FPS, POINTS, LAB_MIN_TESTERS, LAB_ENOUGH_TESTERS, modeTesters, modeMissing, modeCounts, modeToGo, LAB_PART_MARKS, testerPoints, labNotice, labGpus, labSystems, labSystemMark, checkReport } from './lab-engine.js';
 import { openStats, statsOpenFor, closeStats, ago } from './lab-stats.js';
 import { shouldAskLab, labAnswered } from './lab-session.js';
+import { MOD_CATEGORIES } from './mods-shared.js';
 
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
@@ -344,7 +345,7 @@ flagDlg.addEventListener('click', (ev) => { if (ev.target === flagDlg) flagDlg.c
 function openFlag(id, name) {
   flagDlg.innerHTML = `<form method="dialog">
     <h2 id="lab-flag-title">Flag ${esc(name)}</h2>
-    <p class="small muted">Goes to staff with your name. Two flags put a build on hold (builds already on PortWatch stay open). Flagging builds you just don't like costs you your level.</p>
+    <p class="small muted">Goes to staff with your name, and they decide. Flagging builds you just don't like costs you your level.</p>
     <div class="choices">${Object.entries(FLAG_CHOICES).map(([k, l]) => `<label><input type="radio" name="reason" value="${k}" required> ${esc(l)}</label>`).join('')}</div>
     <label>What did you see? (optional) <textarea name="note" rows="2" maxlength="300"></textarea></label>
     <div class="done-actions"><button class="btn primary" type="submit" value="send">Send to staff</button><button class="btn" type="submit" value="cancel" formnovalidate>Cancel</button></div>
@@ -355,9 +356,9 @@ function openFlag(id, name) {
     ev.preventDefault();
     if (!form.reason.value) { form.querySelector('input[name="reason"]').focus(); return; }
     try {
-      const r = await post('flag', { build: id, reason: form.reason.value, note: form.note.value });
+      await post('flag', { build: id, reason: form.reason.value, note: form.note.value });
       flagDlg.close();
-      done('Flag sent', r.held ? '<p>That was the second flag: the build is on hold until staff look at it.</p>' : '<p>Staff will look at it. Thanks for keeping the Lab clean.</p>');
+      done('Flag sent', '<p>Staff will look at it. Thanks for keeping the Lab clean.</p>');
       load();
     } catch (e) { flagDlg.close(); flash(esc(e.message), true); }
   });
@@ -542,6 +543,20 @@ $('#nominate-form').onsubmit = async (ev) => {
   } catch (e) { flash(esc(e.message), true); }
 };
 
+// Mods for the catalogue (mods/), on the same Nominate page behind a Build | Mod switch.
+$('#mod-nominate-form').category.innerHTML = '<option value="">Pick one</option>'
+  + MOD_CATEGORIES.map((c) => `<option value="${c.key}">${esc(c.label)}: ${esc(c.blurb.toLowerCase())}</option>`).join('');
+$('#mod-nominate-form').onsubmit = async (ev) => {
+  ev.preventDefault();
+  const f = ev.target;
+  try {
+    await post('mod-nominate', { repo: f.repo.value, category: f.category.value, reason: f.reason.value });
+    done('Mod nominated', '<p>It goes on the shelf once Trusted Testers endorse it.</p>',
+      [{ label: 'See it waiting', go: () => { location.href = '../mods/#waiting'; } }, { label: 'Done' }]);
+    f.reset();
+  } catch (e) { flash(esc(e.message), true); }
+};
+
 // The tester's page: four numbers, the next level as progress bars (one per thing it needs), how points are
 // earned as four chips, and their reports with evidence shown as icons.
 function renderMe() {
@@ -593,6 +608,10 @@ function renderMe() {
 function route() {
   const name = (location.hash.slice(1).split(/[/=]/)[0] || 'builds').replace('error', 'builds');
   const view = ['builds', 'report', 'specs', 'nominate', 'me'].includes(name) ? name : 'builds';
+  const modTab = location.hash.startsWith('#nominate/mod');
+  $('#nominate-build').hidden = modTab;
+  $('#nominate-mod').hidden = !modTab;
+  $$('.kind-switch [data-kind]').forEach((a) => a.setAttribute('aria-selected', String((a.dataset.kind === 'mod') === modTab)));
   $$('.view').forEach((v) => v.classList.toggle('hidden', v.id !== `view-${view}`));
   $$('[data-nav]').forEach((a) => (a.dataset.nav === view ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current')));
   // "Log in first" shows on the pages that need a login; the builds list has the header's Log in for that.
