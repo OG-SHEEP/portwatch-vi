@@ -54,7 +54,6 @@ function ago(iso) {
 }
 
 const ICON = {
-  nuke: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="2"/><path d="M17.25 21.09A10.5 10.5 0 0 1 6.75 21.09L10.4 14.77A3.2 3.2 0 0 0 13.6 14.77Z"/><path d="M1.5 12A10.5 10.5 0 0 1 6.75 2.91L10.4 9.23A3.2 3.2 0 0 0 8.8 12Z"/><path d="M17.25 2.91A10.5 10.5 0 0 1 22.5 12L15.2 12A3.2 3.2 0 0 0 13.6 9.23Z"/></svg>',
   code: '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m16 18 6-6-6-6M8 6l-6 6 6 6"/></svg>',
   gh: '<svg viewBox="0 0 16 16" aria-hidden="true"><path fill="currentColor" d="M8 0a8 8 0 0 0-2.5 15.6c.4 0 .5-.2.5-.4v-1.5c-2.2.5-2.7-1-2.7-1-.4-.9-.9-1.2-.9-1.2-.7-.5.1-.5.1-.5.8.1 1.2.8 1.2.8.7 1.3 1.9.9 2.4.7 0-.5.3-.9.5-1.1-1.8-.2-3.6-.9-3.6-4 0-.9.3-1.6.8-2.1-.1-.2-.4-1 .1-2.1 0 0 .7-.2 2.2.8a7.5 7.5 0 0 1 4 0c1.5-1 2.2-.8 2.2-.8.4 1.1.2 1.9.1 2.1.5.6.8 1.3.8 2.1 0 3.1-1.9 3.8-3.6 4 .3.3.6.8.6 1.5v2.2c0 .2.1.5.6.4A8 8 0 0 0 8 0Z"/></svg>',
 };
@@ -104,6 +103,15 @@ const IG_PRODUCTS = {
   rdr2: { path: '5653-buy-red-dead-redemption-2-ultimate-edition-ultimate-edition-pc-game-rockstar/', name: 'RDR2 Ultimate Edition', plat: 'PC | Rockstar',
     img: `${IG_CDN}/5653/380x218/red-dead-redemption-2-ultimate-edition-ultimate-edition-pc-game-rockstar-cover.jpg` },
 };
+
+// The GTA VI PS5 key is an EU product: Instant Gaming shows US visitors a 404 for it. They get the PlayStation gift
+// card page instead (sponsor's suggestion), which lists the cards for their own store. `link`, not `path`, so the
+// price script leaves it alone; it has no price, so its button reads "Get the key".
+const IG_PSN_CARDS = { link: 'playstation/gift-cards/', name: 'PlayStation Store gift card', plat: 'PlayStation 5', short: 'PSN card',
+  img: `${IG_CDN}/10595/380x218/playstation-store-gift-card-75-75-card-playstation-4-playstation-5-game-playstation-store-united-states-cover.jpg` };
+// US visitors, told apart by their time zone (no location lookup).
+const US_ZONE = /^(America\/(New_York|Chicago|Denver|Los_Angeles|Phoenix|Anchorage|Juneau|Sitka|Metlakatla|Yakutat|Nome|Adak|Boise|Detroit|Menominee|Indianapolis|Louisville|Indiana\/\w+|Kentucky\/\w+|North_Dakota\/\w+)|Pacific\/Honolulu|US\/\w+)$/;
+const inUS = () => { try { return US_ZONE.test(Intl.DateTimeFormat().resolvedOptions().timeZone || ''); } catch { return false; } };
 
 // The prices start loading with the page: { [Instant Gaming product id]: { price, off } }, fresh ones only.
 const igPrices = fetch(`data/deals.json`, { cache: 'no-cache', signal: AbortSignal.timeout?.(PRICE_WAIT_MS) })
@@ -256,11 +264,14 @@ async function renderSponsor() {
   if (!lede && !news) return;
   const prices = await igPrices;
   const k = spName;
-  const priceOf = (p) => prices[p.path.split('-')[0]];
+  const priceOf = (p) => (p.path ? prices[p.path.split('-')[0]] : null);
   const igUrl = (path = '') => `${IG}/${IG_STORE[getLang()] || 'en'}/${path}?igr=${IG_REF}`;
   const offChip = (d) => (Number(d?.off) > 0 ? `<span class="${k('off')}">-${Math.round(d.off)}%</span>` : '');
   const money = (n) => new Intl.NumberFormat(locale(), { style: 'currency', currency: 'EUR' }).format(n);
-  const linkAttrs = (href, label) => `href="${esc(href)}" target="_blank" rel="sponsored noopener"${label ? ` aria-label="${esc(label)}"` : ''}`;
+  // No aria-label on the placements or their links: AdGuard Base hid the deal by `aside[aria-label^="Sponsored:"]`
+  // (2026-12). The visible "Sponsored" label and each link's own text name them instead.
+  const linkAttrs = (href) => `href="${esc(href)}" target="_blank" rel="sponsored noopener"`;
+  const ps5 = inUS() ? IG_PSN_CARDS : IG_PRODUCTS.ps5;
   const arrow = '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 10h11m-4.5-4.5L15 10l-4.5 4.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   const head = `<p class="${k('head')}"><img class="${k('logo')}" src="assets/img/instant-gaming-logo.svg" alt="Instant Gaming" width="1218" height="348">` +
     `<span class="${k('ad')}">${esc(t('ig.sponsored'))}</span></p>`;
@@ -273,17 +284,16 @@ async function renderSponsor() {
   if (lede) {
     const btn = (p) => {
       const d = priceOf(p);
-      return `<a class="${k('btn')}" ${linkAttrs(igUrl(p.path), t('ig.buyFor', { game: p.name, plat: p.plat }))}>` +
+      return `<a class="${k('btn')}" ${linkAttrs(igUrl(p.link || p.path))}>` +
         `<span class="${k('btnText')}"><small>${esc(p.short)}</small><b>${d ? esc(money(d.price)) : esc(t('ig.getKey'))}</b></span>` +
         offChip(d) +
         `<span class="${k('go')}">${arrow}</span></a>`;
     };
-    const deal = document.createElement('aside');
+    const deal = document.createElement('div');
     deal.className = k('deal');
-    deal.setAttribute('aria-label', t('ig.aria'));
     deal.innerHTML = head +
       `<p class="${k('pitch')}"><b>${esc(t('ig.dealLead'))}</b> ${esc(t('ig.dealText'))}</p>` +
-      `<div class="${k('buy')}">${btn(IG_PRODUCTS.xbox)}${btn(IG_PRODUCTS.ps5)}</div>`;
+      `<div class="${k('buy')}">${btn(IG_PRODUCTS.xbox)}${btn(ps5)}</div>`;
     lede.after(deal);
   }
 
@@ -291,7 +301,7 @@ async function renderSponsor() {
   if (news) {
     const tile = (p) => {
       const d = priceOf(p);
-      return `<a class="${k('tile')}" ${linkAttrs(igUrl(p.path), t('ig.buyFor', { game: p.name, plat: p.plat }))}>` +
+      return `<a class="${k('tile')}" ${linkAttrs(igUrl(p.link || p.path))}>` +
         `<span class="${k('cover')}"><img src="${esc(p.img)}" alt="" width="380" height="218" loading="lazy" decoding="async" referrerpolicy="no-referrer">` +
         offChip(d) + '</span>' +
         `<span class="${k('tileBody')}"><span class="${k('plat')}">${esc(p.plat)}</span><b class="${k('name')}">${esc(p.name)}</b>` +
@@ -301,7 +311,6 @@ async function renderSponsor() {
       `<div class="${k('tiles')}">${products.map(tile).join('')}</div></div>`;
     const banner = document.createElement('section');
     banner.className = 'wrap section';
-    banner.setAttribute('aria-label', t('ig.aria'));
     banner.innerHTML =
       `<div class="${k('banner')}">` +
         `<div class="${k('sun')}" aria-hidden="true"></div>` +
@@ -310,7 +319,7 @@ async function renderSponsor() {
           `<a class="${k('all')}" ${linkAttrs(igUrl('l/gta6'))}>${esc(t('ig.allDeals'))}${arrow}</a>` +
         '</div>' +
         `<div class="${k('groups')}">` +
-          group(t('ig.consoleGroup'), [IG_PRODUCTS.xbox, IG_PRODUCTS.ps5, IG_PRODUCTS.ultimate]) +
+          group(t('ig.consoleGroup'), [IG_PRODUCTS.xbox, ps5, IG_PRODUCTS.ultimate]) +
           group(t('ig.pcGroup'), [IG_PRODUCTS.gtav, IG_PRODUCTS.rdr2]) +
         '</div>' +
       '</div>';
@@ -750,8 +759,8 @@ function renderRace() {
     : `<li class="empty">${esc(t('race.emptyMeasured', { n: LAB_MIN_TESTERS }))}</li>`;
   const more = list.length > RACE_MAX
     ? `<li class="race-more"><a class="lab-btn" href="lab/#builds">${esc(t('race.more', { n: list.length }))}</a></li>` : '';
-  $('#race-list').innerHTML = (list.slice(0, RACE_MAX).map((v) => labCard(v, ranked.indexOf(v) + 1)).join('') || empty) + more +
-    labNuked(state.data.nukedBuilds || []);
+  // The nuked-builds box under the race was taken off (owner, 2026-12-09); nuked builds still leave the race above.
+  $('#race-list').innerHTML = (list.slice(0, RACE_MAX).map((v) => labCard(v, ranked.indexOf(v) + 1)).join('') || empty) + more;
   // A card whose stats were open before a re-sort or a filter change opens again, at once.
   for (const id of openStats) {
     const card = $(`#race-list [data-build="${CSS.escape(id)}"]`);
@@ -796,43 +805,6 @@ function toggleStats(card, open, animate = true) {
     box.dataset.state = 'error';
     box.innerHTML = statsError(err.message);
   });
-}
-
-// Builds taken off GitHub (tracker.json `nukedBuilds`, owner's call 2026-12-01), greyed at the bottom of the race
-// for the record: no rank, no reports. `last` is the Lab result when the build was taken down, and its score
-// shows only if the build was on the bar then (a waiting build's score is missing parts). Each one links the
-// DMCA notice or the article about its removal. Before the race switched to Lab scores (2026-11-30) this was
-// the `nuked.show` card on tracker efforts (Belobug, AvatarManz), which `nukedBuilds` carries on.
-function labNuked(list) {
-  const rows = list.filter((n) => n && n.name);
-  if (!rows.length) return '';
-  const day = (d) => (/^\d{4}-\d{2}-\d{2}$/.test(d || '') ? new Date(`${d}T12:00:00Z`).toLocaleDateString(locale(), { day: 'numeric', month: 'short', timeZone: 'UTC' }) : '');
-  return `<li class="lab-nuked">
-    <p class="lab-nuked-title">${ICON.nuke}<span>${esc(t('nuked.title'))}</span></p>
-    <p class="lab-nuked-sub">${esc(t('nuked.sub'))}</p>
-    <ul>${rows.map((n) => {
-      const effort = n.effort ? state.data.efforts.find((e) => e.id === n.effort) : null;
-      const src = effort?.avatar ? effortAvatar(effort) : avatar(n.repo);
-      const when = day(n.at);
-      const cause = n.cause === 'tos' ? 'tos' : 'dmca';
-      const causeTip = t(cause === 'tos' ? 'nuked.tosTip' : 'nuked.dmcaTip', { date: when });
-      const link = /^https:\/\/[^\s"'<>]+$/.test(n.url || '') ? n.url : '';
-      const L = n.last || {};
-      const scored = Number.isFinite(L.score);
-      const mode = L.rt ? t(L.rt === 'on' ? 'lab.rtOn' : 'lab.rtOff') : '';
-      return `<li id="nuked-${esc(n.lab || n.effort || '')}">
-        <span class="ln-mark" title="${esc(causeTip)}">${ICON.nuke}</span>
-        ${src ? `<img class="e-avatar" src="${esc(src)}" alt="" loading="lazy" data-hide-on-error>` : `<span class="pb-avatar" aria-hidden="true">${esc(n.name.slice(0, 2))}</span>`}
-        <span class="ln-name"><b>${esc(n.name)}</b>${REPO_RE.test(n.repo || '') ? `<small>${esc(n.repo)}</small>` : ''}</span>
-        ${scored ? `<span class="ln-score" title="${esc(t('nuked.lastTip', { mode, n: L.testers ?? 0 }))}"><b>${pct(L.score)}<span>%</span></b><small>${esc(t('nuked.last'))}</small></span>` : ''}
-        <span class="ln-tags">
-          ${L.testers ? `<span class="tag" title="${esc(t('nuked.testersTip'))}">${esc(tn('lab.testers', L.testers))}</span>` : ''}
-          ${link ? `<a class="tag ln-cause" href="${esc(link)}" target="_blank" rel="noopener" title="${esc(causeTip)}">${esc(t(cause === 'tos' ? 'nuked.tos' : 'nuked.dmca'))}</a>` : `<span class="tag ln-cause" title="${esc(causeTip)}">${esc(t(cause === 'tos' ? 'nuked.tos' : 'nuked.dmca'))}</span>`}
-          ${when ? `<time class="ln-when" datetime="${esc(n.at)}">${esc(when)}</time>` : ''}
-        </span>
-      </li>`;
-    }).join('')}</ul>
-  </li>`;
 }
 
 // The systems and graphics-card brands a build runs on, from testers' reports (labSystems and labGpus in
